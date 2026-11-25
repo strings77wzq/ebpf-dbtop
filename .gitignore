@@ -1,0 +1,16 @@
+# Binaries & build outputs
+/ebpf-dbtop
+/bin/
+/dist/
+*.test
+*.out
+coverage.txt
+
+# Generated BPF intermediates (keep bpf2go generated Go/o files if committed, ignore temp headers)
+bpf/vmlinux.h
+
+# IDE & OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
