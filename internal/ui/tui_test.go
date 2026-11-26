@@ -59,3 +59,20 @@ func TestRenderFrameShowsNPlusOneErrorsAndDrops(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeSortKey(t *testing.T) {
+	cases := map[string]string{
+		"qps":    "qps",
+		"QPS":    "qps",
+		"err":    "errors",
+		"errors": "errors",
+		"count":  "count",
+		"":       "p99",
+		"other":  "p99",
+	}
+	for in, want := range cases {
+		if got := normalizeSortKey(in); got != want {
+			t.Fatalf("normalizeSortKey(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

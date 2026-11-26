@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -56,22 +57,39 @@ type model struct {
 }
 
 // Run starts the interactive htop-style TUI until the user quits or ctx is canceled.
-func Run(ctx context.Context, interval time.Duration, fetch FetchFunc) error {
+func Run(ctx context.Context, interval time.Duration, initialSort string, fetch FetchFunc) error {
 	if interval <= 0 {
 		interval = 500 * time.Millisecond
 	}
+	sortBy := normalizeSortKey(initialSort)
 	m := model{
 		fetch:    fetch,
 		interval: interval,
-		sortBy:   "p99",
+		sortBy:   sortBy,
 		width:    120,
 		height:   30,
-		data:     fetch("p99"),
+		data:     fetch(sortBy),
 	}
 
 	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx))
 	_, err := p.Run()
+	if err != nil && errors.Is(err, tea.ErrProgramKilled) && ctx.Err() != nil {
+		return nil
+	}
 	return err
+}
+
+func normalizeSortKey(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "qps":
+		return "qps"
+	case "errors", "err":
+		return "errors"
+	case "count":
+		return "count"
+	default:
+		return "p99"
+	}
 }
 
 func (m model) Init() tea.Cmd {

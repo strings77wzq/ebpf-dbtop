@@ -34,7 +34,7 @@ jobs:
         run: go vet ./...
 
       - name: Unit tests with race detector
-        run: go test -race -v ./...
+        run: go test -race -count=1 -v ./...
 
       - name: Build single binary
         run: go build -o ebpf-dbtop ./cmd/ebpf-dbtop
@@ -56,3 +56,20 @@ jobs:
           else
             echo "/sys/kernel/btf/vmlinux unavailable on runner; using checked-in CO-RE bytecode"
           fi
+
+  e2e:
+    name: Real Kernel + Docker E2E (MySQL 8.0 & Postgres 16)
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run real kernel CO-RE eBPF + Docker MySQL 8.0 & Postgres 16 E2E
+        run: ./scripts/run-e2e.sh

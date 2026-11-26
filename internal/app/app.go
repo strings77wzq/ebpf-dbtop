@@ -186,7 +186,7 @@ func RunPipeline(ctx context.Context, src probe.EventSource, cfg Config, out io.
 	uiCtx, uiCancel := context.WithCancel(ctx)
 	defer uiCancel()
 
-	uiErr := ui.Run(uiCtx, cfg.Interval, func(sortBy string) ui.ViewData {
+	uiErr := ui.Run(uiCtx, cfg.Interval, cfg.SortBy, func(sortBy string) ui.ViewData {
 		rep := buildReport(sortBy)
 		rows := make([]ui.Row, 0, len(rep.Rows))
 		for _, r := range rep.Rows {

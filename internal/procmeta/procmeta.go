@@ -23,9 +23,12 @@ type Info struct {
 	Label         string // e.g. "docker:orders-api" or "host:python3"
 }
 
-type pidCacheKey struct {
-	pid       uint32
+const pidCacheTTL = 5 * time.Second
+
+type pidCacheEntry struct {
+	info      Info
 	startTime string
+	checkedAt time.Time
 }
 
 // Resolver maps (pid, comm) -> host/container metadata with zero heavy SDK dependencies.
@@ -35,7 +38,7 @@ type Resolver struct {
 	httpClient *http.Client
 
 	mu            sync.RWMutex
-	pidCache      map[pidCacheKey]Info
+	pidCache      map[uint32]pidCacheEntry
 	containerName map[string]string
 }
 
@@ -50,7 +53,7 @@ func newResolverWithPaths(procRoot, dockerSock string) *Resolver {
 	r := &Resolver{
 		procRoot:      procRoot,
 		dockerSock:    dockerSock,
-		pidCache:      make(map[pidCacheKey]Info),
+		pidCache:      make(map[uint32]pidCacheEntry),
 		containerName: make(map[string]string),
 	}
 	if dockerSock != "" {
@@ -68,19 +71,30 @@ func newResolverWithPaths(procRoot, dockerSock string) *Resolver {
 }
 
 // Resolve returns cached or freshly inspected host/container attribution for pid.
+// Hot-path hits within pidCacheTTL avoid per-query /proc opens; expired entries re-check /proc/<pid>/stat
+// startTime to detect PID reuse safely.
 func (r *Resolver) Resolve(pid uint32, comm string) Info {
 	if comm == "" {
 		comm = "unknown"
 	}
-	startTime := r.readStartTime(pid)
-	key := pidCacheKey{pid: pid, startTime: startTime}
+	now := time.Now()
 
 	r.mu.RLock()
-	if info, ok := r.pidCache[key]; ok {
-		r.mu.RUnlock()
-		return info
-	}
+	entry, ok := r.pidCache[pid]
 	r.mu.RUnlock()
+
+	if ok && now.Sub(entry.checkedAt) < pidCacheTTL && entry.info.Comm == comm {
+		return entry.info
+	}
+
+	startTime := r.readStartTime(pid)
+	if ok && startTime != "" && entry.startTime == startTime {
+		r.mu.Lock()
+		entry.checkedAt = now
+		r.pidCache[pid] = entry
+		r.mu.Unlock()
+		return entry.info
+	}
 
 	info := Info{
 		PID:   pid,
@@ -102,9 +116,13 @@ func (r *Resolver) Resolve(pid uint32, comm string) Info {
 	r.mu.Lock()
 	// Bound cache size cleanly for long-running sessions.
 	if len(r.pidCache) >= 8192 {
-		r.pidCache = make(map[pidCacheKey]Info)
+		r.pidCache = make(map[uint32]pidCacheEntry)
 	}
-	r.pidCache[key] = info
+	r.pidCache[pid] = pidCacheEntry{
+		info:      info,
+		startTime: startTime,
+		checkedAt: now,
+	}
 	r.mu.Unlock()
 	return info
 }
