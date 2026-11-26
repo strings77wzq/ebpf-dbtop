@@ -103,3 +103,30 @@ func TestStorePercentilesNPlusOneAndRaceSafety(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func BenchmarkNormalizeSQL(b *testing.B) {
+	raw := "/* trace=9812 */ SELECT id, email, total FROM orders_2026 WHERE user_id = 42 AND status = 'paid' AND sku IN (101, 102, 103, 104)"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = NormalizeSQL(raw)
+	}
+}
+
+func BenchmarkStoreRecord(b *testing.B) {
+	st := NewStore(60 * time.Second)
+	obs := Observation{
+		At:        time.Now(),
+		PID:       1234,
+		CgroupID:  42,
+		Source:    "ctr:orders-api",
+		Engine:    "postgres",
+		RawSQL:    "SELECT id, total FROM orders WHERE user_id = 42 AND status = 'paid'",
+		LatencyNS: 2_500_000,
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		st.Record(obs)
+	}
+}

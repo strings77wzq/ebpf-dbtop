@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run deterministic verification gate
+        run: |
+          test -z "$(gofmt -l .)"
+          make dag-check
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Build linux/amd64 CO-RE single binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o dist/ebpf-dbtop ./cmd/ebpf-dbtop
+          tar -C dist -czf "dist/ebpf-dbtop_${VERSION}_linux_amd64.tar.gz" ebpf-dbtop
+          (cd dist && sha256sum "ebpf-dbtop_${VERSION}_linux_amd64.tar.gz" > checksums.txt)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/ebpf-dbtop_*_linux_amd64.tar.gz
+            dist/checksums.txt

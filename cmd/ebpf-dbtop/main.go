@@ -14,7 +14,7 @@ import (
 	"github.com/strings77wzq/ebpf-dbtop/internal/app"
 )
 
-const version = "0.1.0-dev"
+var version = "0.1.0-dev"
 
 func main() {
 	portsFlag := flag.String("ports", "3306,5432", "comma-separated target DB ports to monitor (client-side dport)")

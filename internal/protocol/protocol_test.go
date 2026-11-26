@@ -228,3 +228,32 @@ func TestCustomPortAutoDetection(t *testing.T) {
 		t.Fatalf("expected 0 UnknownFrames with startup/greeting sniff, got %d", tr.Stats().UnknownFrames)
 	}
 }
+
+func BenchmarkTrackerMySQLQuery(b *testing.B) {
+	tr := NewTracker(4096)
+	tx := basePacket(true, 3306, 1_000_000, makeMySQLPacket(0, append([]byte{mysqlComQuery}, []byte("SELECT * FROM orders WHERE user_id = 42 AND status = 'paid'")...)))
+	rx := basePacket(false, 3306, 2_500_000, makeMySQLPacket(1, []byte{0x02}))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tr.Feed(tx)
+		tr.Feed(rx)
+	}
+}
+
+func BenchmarkTrackerPostgresPipeline(b *testing.B) {
+	tr := NewTracker(4096)
+	var pipe bytes.Buffer
+	pipe.Write(makePGFrame('P', []byte("\x00SELECT id, total FROM orders WHERE user_id = $1\x00\x00\x00")))
+	pipe.Write(makePGFrame('B', []byte("\x00\x00\x00\x00\x00\x00\x00\x00")))
+	pipe.Write(makePGFrame('E', []byte("\x00\x00\x00\x00\x00")))
+	pipe.Write(makePGFrame('S', nil))
+	tx := basePacket(true, 5432, 1_000_000, pipe.Bytes())
+	rx := basePacket(false, 5432, 3_000_000, append(makePGFrame('C', []byte("SELECT 1\x00")), makePGFrame('Z', []byte{'I'})...))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tr.Feed(tx)
+		tr.Feed(rx)
+	}
+}
