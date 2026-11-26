@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting (gofmt)
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Check unidirectional package DAG
+        run: make dag-check
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Unit tests with race detector
+        run: go test -race -v ./...
+
+      - name: Build single binary
+        run: go build -o ebpf-dbtop ./cmd/ebpf-dbtop
+
+      - name: Verify E2E suite compiles (-tags=e2e)
+        run: go test -tags=e2e -c -o /dev/null ./e2e/...
+
+      - name: Verify eBPF CO-RE C compilation (if host BTF available)
+        run: |
+          if [ -r /sys/kernel/btf/vmlinux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq clang llvm libbpf-dev linux-tools-common linux-tools-generic
+            BPFTOOL_BIN=$(command -v bpftool || find /usr/lib/linux-tools -name bpftool 2>/dev/null | head -n1)
+            if [ -n "$BPFTOOL_BIN" ]; then
+              make generate BPFTOOL="$BPFTOOL_BIN"
+            else
+              echo "bpftool not found on runner; skipping bpf2go regeneration"
+            fi
+          else
+            echo "/sys/kernel/btf/vmlinux unavailable on runner; using checked-in CO-RE bytecode"
+          fi
