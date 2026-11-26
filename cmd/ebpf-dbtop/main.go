@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/strings77wzq/ebpf-dbtop/internal/app"
 )
@@ -18,7 +19,12 @@ const version = "0.1.0-dev"
 func main() {
 	portsFlag := flag.String("ports", "3306,5432", "comma-separated target DB ports to monitor (client-side dport)")
 	durationFlag := flag.Duration("duration", 0, "optional run duration before clean exit (e.g. 10s; 0 = until Ctrl+C)")
-	jsonFlag := flag.Bool("json", false, "output events as NDJSON")
+	windowFlag := flag.Duration("window", 60*time.Second, "sliding aggregation window")
+	intervalFlag := flag.Duration("interval", 500*time.Millisecond, "TUI refresh interval")
+	sortFlag := flag.String("sort", "p99", "initial sort order: p99, qps, errors, count")
+	dockerSockFlag := flag.String("docker-sock", "/var/run/docker.sock", "Docker Unix socket path for container name attribution")
+	jsonFlag := flag.Bool("json", false, "output aggregated JSON summary instead of TUI")
+	rawFlag := flag.Bool("raw", false, "output raw captured TCP frames (Phase 2 debug mode)")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -36,18 +42,20 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	summary, err := app.RunKernelRawTap(ctx, app.Config{
-		Ports:    ports,
-		Duration: *durationFlag,
-		JSONOut:  *jsonFlag,
-	}, os.Stdout, os.Stderr, version)
+	err = app.RunLive(ctx, app.Config{
+		Version:    version,
+		Ports:      ports,
+		Duration:   *durationFlag,
+		Window:     *windowFlag,
+		Interval:   *intervalFlag,
+		SortBy:     *sortFlag,
+		DockerSock: *dockerSockFlag,
+		JSONOut:    *jsonFlag,
+		RawMode:    *rawFlag,
+	}, os.Stdout, os.Stderr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
-	}
-
-	if !*jsonFlag {
-		fmt.Fprintf(os.Stderr, "\nStopped cleanly: captured=%d dropped=%d\n", summary.Captured, summary.Dropped)
 	}
 }
 
