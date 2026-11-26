@@ -1,6 +1,6 @@
 # `ebpf-dbtop` 技术设计稿（v0.1）
 
-> 状态：`待 Review 拍板` | 14 天冻结锁：`2026-11-26 ~ 2026-12-09`
+> 状态：`v0.1 已评审拍板（2026-11-26）` | 14 天冻结锁：`2026-11-26 ~ 2026-12-09`
 > 核心原则：**Dumb Kernel Tap（~150 行极简 eBPF 字节探针） + Smart Go DB-Proxy Engine（~90% 纯 Go 线协议解析与 SQL 诊断）** —— 最大化发挥 **RDS + 数据库中间件 Proxy** 主场优势，同时把内核态复杂度压到最低。
 
 ---
@@ -17,8 +17,8 @@
   *“Zero-instrumentation `htop` for MySQL & PostgreSQL — one Go binary using eBPF to attribute live SQL QPS, P99 latency, errors, and N+1 bursts to the exact PID and container.”*
 
 ### 2. 全局最优解：Dumb Kernel Tap + Smart Go DB-Proxy Engine
-- **内核态 eBPF（极薄、极蠢，~150–180 行受限 C）**：**严禁在内核态做任何 SQL 或协议解析**。探针只做一件事——在 TCP 收发路径上按目标/源端口（默认 `3306`, `5432`）过滤，将 `(timestamp_ns, pid, tid, cgroup_id, comm, saddr, sport, daddr, dport, direction, payload[<=512B])` 写入 `BPF_MAP_TYPE_RINGBUF`。
-- **用户态 Go（核心壁垒，~90% 代码量）**：复用数据库 Proxy 工程思路，完成连接级 TCP 流重组、MySQL/PostgreSQL 二进制线协议状态机解码、请求-响应配对计 RTT、SQL 参数脱敏归一化、进程/容器归因及实时终端 TUI 渲染。
+- **内核态 eBPF（极薄、极蠢，~150–180 行受限 C）**：**严禁在内核态做任何 SQL 或协议解析**。探针只做一件事——在 TCP 收发路径上**仅按远端目标端口 `dport`（默认 `3306`, `5432`）过滤客户端侧 Socket**（避免同宿主机/Docker 环境下把 DB 服务端回包当客户端重复抓两遍），将 `(timestamp_ns, pid, tid, cgroup_id, comm, saddr, sport, daddr, dport, direction, orig_len, payload[<=512B])` 写入 `BPF_MAP_TYPE_RINGBUF`。
+- **用户态 Go（核心壁垒，~90% 代码量）**：复用数据库 Proxy 工程思路，基于 512B 帧头状态机（**不做无意义的 10MB 整包流重组**）完成 MySQL/PostgreSQL 二进制线协议解码、请求-响应首包 RTT 配对、SQL 参数脱敏归一化、进程/容器归因及实时终端 TUI 渲染。
 - **单二进制零依赖交付（CO-RE）**：开发期用 `clang` + `bpf2go` 将 BPF 字节码直接编译进 Go 二进制；目标 Linux（内核 ≥5.8 且开启 BTF）下载单文件 `sudo ./ebpf-dbtop` 即跑，**无需目标机安装 clang、LLVM 或内核头文件**。
 
 ### 3. 显式 Non-Goals（v0.1 14 天范围防火墙）
@@ -82,21 +82,22 @@ sequenceDiagram
 - **为什么不选 `tc`/`XDP`？** 网卡层丢失了 `current` 进程上下文（拿不到精准 `pid`、`comm`、`cgroup_id`），违背“按进程/容器归因”的核心卖点。
 - **为什么不选 syscall `write`/`read` tracepoint？** 必须同时追踪 `socket`/`connect`/`close`/`dup2` 维护 `fd → 4-tuple` 映射表，且 Go/Java/Python 混用 `write`/`writev`/`sendto`/`sendmsg`，状态极易漂移。
 - **最终方案与 Linux 6.4+ 关键避坑**：
-  - 挂 `kprobe/tcp_sendmsg(sk, msg, size)` 直接拿到 `struct sock *sk`（一步获取四元组并按端口过滤，过滤掉 99.9% 非 DB 流量）；
-  - 挂 `kprobe/tcp_recvmsg` 暂存 `(sk, msg)` 到 per-thread BPF HashMap，在 `kretprobe/tcp_recvmsg` 拿到真实返回值 `ret > 0` 后再读出已写入用户态缓冲区的字节；
-  - **Linux 6.4+ 必踩大坑预防（本机 WSL2 内核 6.18 直接命中）**：Linux 6.4 引入单缓冲区类型 `ITER_UBUF`（Go `net.Conn` 默认走此路径），不能照搬老教程只读 `msg->msg_iter.iov->iov_base`，必须使用 CO-RE 分支兼容 `ITER_UBUF`（`msg_iter.ubuf`）与 `ITER_IOVEC`（`__iov->iov_base`）。
+  - 挂 `kprobe/tcp_sendmsg(sk, msg, size)` 直接拿到 `struct sock *sk`，**仅过滤远端 `dport`（客户端侧 Socket）**，一步滤掉 99.9% 非 DB 流量，且杜绝同宿主机/Docker 下抓到 `mysqld`/`postgres` 服务端重复事件；
+  - 挂 `kprobe/tcp_recvmsg` **在函数入口立即解析并暂存用户态缓冲区基址 `user_buf`**（不可只存 `msg` 指针，因内核在 `tcp_recvmsg` 执行中会原地推进 `msg_iter.iov_offset` / `__iov`）与 `(sk, sport, dport, saddr, daddr)` 到 per-thread BPF HashMap；在 `kretprobe/tcp_recvmsg` 拿到真实返回值 `ret > 0` 后，直接从已保存的 `user_buf` 读出 `min(ret, 512)` 字节；
+  - **Linux 6.4+ 必踩大坑预防（本机 WSL2 6.18 BTF 已实测验证）**：`enum iter_type` 中 `ITER_UBUF = 0`、`ITER_IOVEC = 1`，CO-RE 分支兼容 `ITER_UBUF`（`msg_iter.ubuf + iov_offset`）与 `ITER_IOVEC`（`msg_iter.__iov->iov_base + iov_offset`）。
 - **诚实可观测性**：RingBuf 满导致内核丢事件时，用单独 `BPF_MAP_TYPE_PERCPU_ARRAY` 累加 `dropped_events`，在 TUI 顶栏明确显示丢包率，绝不静默丢数据。
 
 ### 2. MySQL / PostgreSQL 线协议用户态解码边界（纯 Go，发挥 DB-Proxy 长处）
+- **512B 帧头状态机（反过度设计，永不脱同步）**：因每次系统调用只采集前 512B，大结果集（如 10MB `SELECT`）中间字节缺失，因此**不做连续字节流重组**——`DIR_TX` 解请求帧头并登记 `InFlight{sql, startTs}`，`DIR_RX` 在 `InFlight != nil` 时识别响应首包/错误帧即结算 TTFB RTT 并清空 `InFlight`，跳过后续大结果集分片。
 - **MySQL 协议（端口 `3306`）**：
   - 帧头 4 字节：`payload_len (3B LE) + seq_id (1B)`；
   - 请求解码：`0x03` (`COM_QUERY`) 直接提取 SQL；`0x16` (`COM_STMT_PREPARE`) 记录待绑定的 SQL，回包 `OK` 提取 `stmt_id` 缓存；`0x17` (`COM_STMT_EXECUTE`) 用 `stmt_id` 查表还原 SQL；
-  - 响应判定：`0x00` (`OK`)、`0xff` (`ERR`，提取 `error_code`)、或结果集首包收到即结算首包延迟（TTFB / 事务完成时间）。
+  - 响应判定：校验 `seq_id == 1`，识别 `0x00` (`OK`)、`0xff` (`ERR`，提取 `error_code`) 或结果集列数首包即结算 TTFB RTT。
 - **PostgreSQL v3 协议（端口 `5432`）**：
   - 帧头 5 字节：`msg_type (1B) + length (4B BE, 含自身 4B)`；
-  - 请求解码：`'Q'` (Simple Query)、`'P'` (Parse，缓存 `stmt_name -> sql`)、`'E'` (Execute，查表还原 SQL)；
-  - 响应判定：`'C'` (CommandComplete) / `'Z'` (ReadyForQuery) 结算 RTT，`'E'` (ErrorResponse) 标记错误并提取 `SQLSTATE`。
-- **SQL 脱敏与归一化（纯 Go 轻量词法扫描器，零重量级 SQL Parser 依赖）**：将数字常量、单引号字符串、`IN (1,2,3...)` 折叠为 `?` 与 `IN (?)`，性能保证单核 >100k QPS 归一化且绝不泄露业务 PII 原文。
+  - **Pipeline 多帧循环解码**：Go `pgx`/`lib/pq` 常把 `Parse('P') + Bind('B') + Describe('D') + Execute('E') + Sync('S')` 拼进单次 `tcp_sendmsg`，解码器在单个 `Payload` 内循环消费多帧，维护 `stmt_name -> sql`（含匿名语句 `""`）与 `portal_name -> stmt_name`；
+  - 响应判定：扫描首个 `'E'` (`ErrorResponse`，提取 `SQLSTATE`) 或首个有效响应/完成帧（`'C'`/`'Z'`/`'T'`/`'D'`）结算 TTFB RTT。
+- **SQL 脱敏归一化与 N+1 判定**：纯 Go 轻量词法扫描器（零重量级 SQL Parser 依赖）折叠数字、字符串与 `IN (...)` 为 `?`；N+1 突发写死确定性默认规则（同一 `(pid, cgroup_id, fingerprint)` 在 1s 滑动窗口内执行 `SELECT` ≥ 20 次即标记 `[N+1]`，v0.1 不堆多余 CLI 开关）。
 
 ### 3. 容器名归因与低侵入原则（零重型 Docker SDK）
 - 通过 `/proc/<pid>/cgroup` 提取 64 位容器 ID（兼容 cgroup v1 与 cgroup v2 `docker-<id>.scope` / `cri-containerd-<id>.scope`），结果按 `(pid, start_time)` 缓存，避免高频读 `/proc`；
