@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"syscall"
 
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
@@ -49,6 +50,17 @@ func NewKernelSource(ports []uint16) (*KernelSource, error) {
 		if err := src.objs.TargetPorts.Put(&p, &val); err != nil {
 			rollback()
 			return nil, fmt.Errorf("register target port %d: %w", p, err)
+		}
+	}
+
+	// Register our own /proc/self/ns/pid inode so kernel probe reports PIDs matching our /proc view.
+	var nsStat syscall.Stat_t
+	if err := syscall.Stat("/proc/self/ns/pid", &nsStat); err == nil && nsStat.Ino > 0 {
+		nsKey := uint32(0)
+		nsIno := uint32(nsStat.Ino)
+		if err := src.objs.TargetPidns.Put(&nsKey, &nsIno); err != nil {
+			rollback()
+			return nil, fmt.Errorf("register target pidns inode %d: %w", nsIno, err)
 		}
 	}
 

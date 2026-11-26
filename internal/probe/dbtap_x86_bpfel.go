@@ -50,6 +50,7 @@ const (
 	dbtapMapActiveRecvs          = "active_recvs"
 	dbtapMapDroppedEvents        = "dropped_events"
 	dbtapMapEvents               = "events"
+	dbtapMapTargetPidns          = "target_pidns"
 	dbtapMapTargetPorts          = "target_ports"
 	dbtapProgKprobeTcpRecvmsg    = "kprobe_tcp_recvmsg"
 	dbtapProgKprobeTcpSendmsg    = "kprobe_tcp_sendmsg"
@@ -111,6 +112,7 @@ type dbtapMapSpecs struct {
 	ActiveRecvs   *ebpf.MapSpec `ebpf:"active_recvs"`
 	DroppedEvents *ebpf.MapSpec `ebpf:"dropped_events"`
 	Events        *ebpf.MapSpec `ebpf:"events"`
+	TargetPidns   *ebpf.MapSpec `ebpf:"target_pidns"`
 	TargetPorts   *ebpf.MapSpec `ebpf:"target_ports"`
 }
 
@@ -144,6 +146,7 @@ type dbtapMaps struct {
 	ActiveRecvs   *ebpf.Map `ebpf:"active_recvs"`
 	DroppedEvents *ebpf.Map `ebpf:"dropped_events"`
 	Events        *ebpf.Map `ebpf:"events"`
+	TargetPidns   *ebpf.Map `ebpf:"target_pidns"`
 	TargetPorts   *ebpf.Map `ebpf:"target_ports"`
 }
 
@@ -152,6 +155,7 @@ func (m *dbtapMaps) Close() error {
 		m.ActiveRecvs,
 		m.DroppedEvents,
 		m.Events,
+		m.TargetPidns,
 		m.TargetPorts,
 	)
 }

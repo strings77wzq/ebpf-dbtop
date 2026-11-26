@@ -75,8 +75,52 @@ struct {
     __type(value, __u64);
 } dropped_events SEC(".maps");
 
+// Observer's PID namespace inode (from stat("/proc/self/ns/pid"), key 0).
+// Translating task PIDs into this namespace guarantees exact /proc/<pid> and container
+// attribution across bare-metal Linux, WSL2 systemd namespaces, and nested containers.
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} target_pidns SEC(".maps");
+
 // Force BTF emission for bpf2go -type db_event.
 const struct db_event *unused_db_event __attribute__((unused));
+
+static __always_inline __u32 resolve_ns_pid(struct pid *tpid, __u32 target_ino, __u32 fallback) {
+    if (!tpid || target_ino == 0) {
+        return fallback;
+    }
+
+    unsigned int level = BPF_CORE_READ(tpid, level);
+    if (level > 3) {
+        level = 3;
+    }
+
+    __u64 numbers_off = bpf_core_field_offset(struct pid, numbers);
+    const char *base = (const char *)tpid + numbers_off;
+
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        if ((unsigned int)i > level) {
+            break;
+        }
+        struct upid up = {};
+        if (bpf_probe_read_kernel(&up, sizeof(up), base + i * sizeof(struct upid)) != 0) {
+            break;
+        }
+        if (!up.ns) {
+            continue;
+        }
+        unsigned int inum = BPF_CORE_READ(up.ns, ns.inum);
+        if (inum == target_ino && up.nr > 0) {
+            return (__u32)up.nr;
+        }
+    }
+
+    return fallback;
+}
 
 static __always_inline void inc_dropped(void) {
     __u32 key = 0;
@@ -184,10 +228,26 @@ static __always_inline int emit_event(
     }
 
     __u64 pid_tgid = bpf_get_current_pid_tgid();
+    __u32 pid = pid_tgid >> 32;
+    __u32 tid = (__u32)pid_tgid;
+
+    __u32 ns_key = 0;
+    __u32 *target_ino = bpf_map_lookup_elem(&target_pidns, &ns_key);
+    if (target_ino && *target_ino != 0) {
+        struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+        if (task) {
+            struct task_struct *leader = BPF_CORE_READ(task, group_leader);
+            struct pid *tgid_pid = leader ? BPF_CORE_READ(leader, thread_pid) : NULL;
+            struct pid *tid_pid = BPF_CORE_READ(task, thread_pid);
+            pid = resolve_ns_pid(tgid_pid, *target_ino, pid);
+            tid = resolve_ns_pid(tid_pid, *target_ino, tid);
+        }
+    }
+
     ev->timestamp_ns = bpf_ktime_get_ns();
     ev->cgroup_id    = bpf_get_current_cgroup_id();
-    ev->pid          = pid_tgid >> 32;
-    ev->tid          = (__u32)pid_tgid;
+    ev->pid          = pid;
+    ev->tid          = tid;
     ev->orig_len     = orig_len;
     ev->sport        = sport;
     ev->dport        = dport;

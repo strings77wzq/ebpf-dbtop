@@ -42,12 +42,16 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func buildDSNs(mysqlAddr, pgAddr string) (string, string) {
+	mysqlDSN := envOr("E2E_MYSQL_DSN", fmt.Sprintf("root:dbtoppass@tcp(%s)/dbtop?tls=false&allowNativePasswords=true&timeout=5s&readTimeout=5s", mysqlAddr))
+	pgDSN := envOr("E2E_PG_DSN", fmt.Sprintf("postgres://postgres:dbtoppass@%s/dbtop?sslmode=disable&connect_timeout=5", pgAddr))
+	return mysqlDSN, pgDSN
+}
+
 func runChildWorkload() error {
 	mysqlAddr := envOr("E2E_MYSQL_ADDR", defaultMySQLHostPort)
 	pgAddr := envOr("E2E_PG_ADDR", defaultPGHostPort)
-
-	mysqlDSN := envOr("E2E_MYSQL_DSN", fmt.Sprintf("root:dbtoppass@tcp(%s)/dbtop?tls=false&allowNativePasswords=true", mysqlAddr))
-	pgDSN := envOr("E2E_PG_DSN", fmt.Sprintf("postgres://postgres:dbtoppass@%s/dbtop?sslmode=disable", pgAddr))
+	mysqlDSN, pgDSN := buildDSNs(mysqlAddr, pgAddr)
 
 	if err := runMySQLWorkload(mysqlDSN); err != nil {
 		return fmt.Errorf("mysql workload: %w", err)
@@ -56,6 +60,29 @@ func runChildWorkload() error {
 		return fmt.Errorf("postgres workload: %w", err)
 	}
 	return nil
+}
+
+func waitForDBReady(driver, dsn string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		db, err := sql.Open(driver, dsn)
+		if err != nil {
+			lastErr = err
+			time.Sleep(250 * time.Millisecond)
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err = db.PingContext(ctx)
+		cancel()
+		_ = db.Close()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		time.Sleep(250 * time.Millisecond)
+	}
+	return fmt.Errorf("%s not reachable from host after %v: %w", driver, timeout, lastErr)
 }
 
 func runMySQLWorkload(dsn string) error {
@@ -188,6 +215,16 @@ func TestRealKernelMySQLAndPostgresE2E(t *testing.T) {
 	binPath := envOr("E2E_BINARY", filepath.Join("..", "ebpf-dbtop"))
 	if _, err := os.Stat(binPath); err != nil {
 		t.Fatalf("ebpf-dbtop binary not found at %q (run `make build` first): %v", binPath, err)
+	}
+
+	// Verify both databases accept real host-side TCP + driver auth BEFORE attaching eBPF,
+	// avoiding container boot/init races and keeping startup retries out of captured metrics.
+	mysqlDSN, pgDSN := buildDSNs(mysqlAddr, pgAddr)
+	if err := waitForDBReady("mysql", mysqlDSN, 20*time.Second); err != nil {
+		t.Fatalf("host readiness check failed: %v", err)
+	}
+	if err := waitForDBReady("postgres", pgDSN, 20*time.Second); err != nil {
+		t.Fatalf("host readiness check failed: %v", err)
 	}
 
 	// Start the real compiled ebpf-dbtop binary in --json mode.
