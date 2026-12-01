@@ -45,7 +45,15 @@ Keys: [1/p] P99  [2/r] QPS  [3/e] Errors  [4/c] Count  [Space] Pause  [q/Ctrl+C]
 - 运行时具备 `CAP_BPF` / `root` 权限
 - **目标机无需安装** `clang`、LLVM 或内核头文件（CO-RE 字节码已内嵌在单二进制中）
 
-### 从源码构建
+### 方式 1：下载预编译单二进制（`linux/amd64`）
+
+```bash
+curl -sSfL https://github.com/strings77wzq/ebpf-dbtop/releases/latest/download/ebpf-dbtop_linux_amd64.tar.gz \
+  | tar -xz
+sudo ./ebpf-dbtop
+```
+
+### 方式 2：从源码构建
 
 ```bash
 git clone https://github.com/strings77wzq/ebpf-dbtop.git

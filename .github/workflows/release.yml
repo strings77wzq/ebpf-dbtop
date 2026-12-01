@@ -37,12 +37,15 @@ jobs:
           mkdir -p dist
           go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o dist/ebpf-dbtop ./cmd/ebpf-dbtop
           tar -C dist -czf "dist/ebpf-dbtop_${VERSION}_linux_amd64.tar.gz" ebpf-dbtop
-          (cd dist && sha256sum "ebpf-dbtop_${VERSION}_linux_amd64.tar.gz" > checksums.txt)
+          cp "dist/ebpf-dbtop_${VERSION}_linux_amd64.tar.gz" "dist/ebpf-dbtop_linux_amd64.tar.gz"
+          (cd dist && sha256sum "ebpf-dbtop_${VERSION}_linux_amd64.tar.gz" "ebpf-dbtop_linux_amd64.tar.gz" > checksums.txt)
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: |
             dist/ebpf-dbtop_*_linux_amd64.tar.gz
+            dist/ebpf-dbtop_linux_amd64.tar.gz
             dist/checksums.txt

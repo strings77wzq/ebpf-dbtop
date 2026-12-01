@@ -48,7 +48,7 @@ When database CPU spikes or a connection pool saturates in production, existing 
 ### Option 1: Download Prebuilt Binary (`linux/amd64`)
 
 ```bash
-curl -sSfL https://github.com/strings77wzq/ebpf-dbtop/releases/latest/download/ebpf-dbtop_v0.1.0_linux_amd64.tar.gz \
+curl -sSfL https://github.com/strings77wzq/ebpf-dbtop/releases/latest/download/ebpf-dbtop_linux_amd64.tar.gz \
   | tar -xz
 sudo ./ebpf-dbtop
 ```
