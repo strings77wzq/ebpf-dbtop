@@ -36,3 +36,4 @@
 | 日期 | 分支 / 里程碑 | 状态 | 文档 |
 | :--- | :--- | :---: | :--- |
 | 2026-11-26 | `v0.1` 初始架构设计基线 | `已落地` | [2026-11-26-v0.1-architecture.md](./2026-11-26-v0.1-architecture.md) |
+| 2026-11-30 | `fix/aggregator-high-qps`（计数层与延迟采样层解耦） | `已落地` | [2026-11-30-fix-aggregator-high-qps.md](./2026-11-30-fix-aggregator-high-qps.md) |

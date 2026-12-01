@@ -7,3 +7,4 @@
 | 日期 | 里程碑 / 分支 | 状态 | 对应设计稿 | 记录文件 |
 | :--- | :--- | :---: | :---: | :--- |
 | 2026-11-26 | `v0.1` 架构设计稿评审 | `已拍板` | [v0.1 架构基线](../design/2026-11-26-v0.1-architecture.md) | [2026-11-26-v0.1-design-review.md](./2026-11-26-v0.1-design-review.md) |
+| 2026-12-01 | `fix/aggregator-high-qps` | `已合并` | [计数层与延迟采样层解耦](../design/2026-11-30-fix-aggregator-high-qps.md) | [2026-12-01-fix-aggregator-high-qps-cr.md](./2026-12-01-fix-aggregator-high-qps-cr.md) |

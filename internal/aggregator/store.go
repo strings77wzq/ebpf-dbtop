@@ -85,6 +85,11 @@ type samplePoint struct {
 	isErr     bool
 }
 
+type secBucket struct {
+	sec   int64
+	count int
+}
+
 type groupState struct {
 	key        groupKey
 	source     string
@@ -93,10 +98,20 @@ type groupState struct {
 	totalErrs  uint64
 	lastErr    string
 	lastSeen   time.Time
+
+	// Layer 1 (exact counting): fixed 1-second ring buckets spanning the active window
+	// so WindowCount, QPS, and Peak1sRate scale beyond maxSamplesPerGroup.
+	secBuckets []secBucket
+
+	// Layer 2 (bounded latency sampling): circular buffer capped at maxSamplesPerGroup.
+	// Overwriting in place via sampleHead avoids Go sub-slice backing-array retention.
 	samples    []samplePoint
+	sampleHead int // next overwrite index once len(samples) == maxSamplesPerGroup
 }
 
 // Store is the sole owner of sliding-window SQL metrics.
+// Concurrency-safe via sync.RWMutex: designed for one hot writer (app event loop)
+// and periodic readers (TUI tick / --json shutdown) reading immutable Snapshots.
 type Store struct {
 	mu      sync.RWMutex
 	window  time.Duration
@@ -106,6 +121,7 @@ type Store struct {
 	errors  uint64
 }
 
+// NewStore creates a Store with the given sliding window (defaulting to 60s if <= 0).
 func NewStore(window time.Duration) *Store {
 	if window <= 0 {
 		window = defaultWindow
@@ -118,7 +134,9 @@ func NewStore(window time.Duration) *Store {
 }
 
 // Record ingests one completed SQL Observation safely under lock.
+// Normalizes SQL outside the write lock to keep the critical section O(1).
 func (s *Store) Record(obs Observation) {
+	// Normalize outside s.mu.Lock() so regex/token scanning never blocks Snapshot readers.
 	fp := NormalizeSQL(obs.RawSQL)
 	if fp == "" {
 		return
@@ -138,6 +156,7 @@ func (s *Store) Record(obs Observation) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// Lifetime counters are monotonic across the process lifetime even after groups age out.
 	s.total++
 	if obs.ErrorCode != "" {
 		s.errors++
@@ -145,13 +164,15 @@ func (s *Store) Record(obs Observation) {
 
 	g, ok := s.groups[key]
 	if !ok {
+		// Enforce hard group cardinality bound to prevent unbounded memory growth under dynamic SQL.
 		if len(s.groups) >= maxTrackedGroups {
 			s.evictOldestLocked()
 		}
 		g = &groupState{
-			key:      key,
-			source:   obs.Source,
-			isSelect: strings.HasPrefix(strings.ToUpper(fp), "SELECT "),
+			key:        key,
+			source:     obs.Source,
+			isSelect:   strings.HasPrefix(strings.ToUpper(fp), "SELECT "),
+			secBuckets: make([]secBucket, s.bucketSlots()),
 		}
 		s.groups[key] = g
 	}
@@ -160,29 +181,74 @@ func (s *Store) Record(obs Observation) {
 		g.source = obs.Source
 	}
 	g.totalCount++
-	g.lastSeen = at
+	if at.After(g.lastSeen) {
+		g.lastSeen = at
+	}
 	if obs.ErrorCode != "" {
 		g.totalErrs++
 		g.lastErr = obs.ErrorCode
 	}
 
-	g.samples = append(g.samples, samplePoint{
+	// Layer 1 (exact 1s ring buckets): map unix second to fixed slot.
+	// Guard with `sec > b.sec` so out-of-order late events never clobber a newer second bucket.
+	sec := at.Unix()
+	slot := int(sec % int64(len(g.secBuckets)))
+	if slot < 0 {
+		slot += len(g.secBuckets)
+	}
+	b := &g.secBuckets[slot]
+	if b.count == 0 || sec > b.sec {
+		b.sec = sec
+		b.count = 1
+	} else if b.sec == sec {
+		b.count++
+	}
+
+	// Layer 2 (bounded circular latency ring): grow lazily for low-frequency SQL,
+	// then overwrite oldest entry in place once full (zero reallocations after warmup).
+	pt := samplePoint{
 		at:        at,
 		latencyNS: obs.LatencyNS,
 		isErr:     obs.ErrorCode != "",
-	})
-	if len(g.samples) > maxSamplesPerGroup {
-		g.samples = g.samples[len(g.samples)-maxSamplesPerGroup:]
+	}
+	if len(g.samples) < maxSamplesPerGroup {
+		g.samples = append(g.samples, pt)
+	} else {
+		g.samples[g.sampleHead] = pt
+		g.sampleHead++
+		if g.sampleHead == maxSamplesPerGroup {
+			g.sampleHead = 0
+		}
 	}
 }
 
+// bucketSlots allocates +2 headroom over the window seconds so boundary seconds
+// never wrap onto active slots inside [cutoff, now].
+func (s *Store) bucketSlots() int {
+	secs := int(math.Ceil(s.window.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	return secs + 2
+}
+
 // Snapshot computes an immutable sliding-window Snapshot sorted by sortBy.
+// Safe for concurrent calls; omits groups with zero observations in the active window
+// while keeping lifetime TotalQueries and TotalErrors intact.
 func (s *Store) Snapshot(now time.Time, sortBy SortBy) Snapshot {
 	if now.IsZero() {
 		now = time.Now()
 	}
 	cutoff := now.Add(-s.window)
+	// Round up the oldest valid bucket second when cutoff has sub-second remainder
+	// so partially expired observations from the prior second are not over-counted.
+	oldestValidSec := cutoff.Unix()
+	if cutoff.Nanosecond() > 0 {
+		oldestValidSec++
+	}
+	nowSec := now.Unix()
 
+	// Hold RLock only while reading group maps/rings; sort Rows after unlocking.
 	s.mu.RLock()
 	elapsed := now.Sub(s.started).Seconds()
 	if elapsed < 1 {
@@ -195,13 +261,35 @@ func (s *Store) Snapshot(now time.Time, sortBy SortBy) Snapshot {
 	var nPlusOneCount int
 
 	for _, g := range s.groups {
-		latencies := make([]float64, 0, len(g.samples))
-		recent1s := 0
-		oneSecCutoff := now.Add(-nPlusOneWindow)
-		var maxMS float64
+		// Fast-path expiry (Option 2a): skip groups whose newest query already slid out of [cutoff, now].
+		if g.lastSeen.Before(cutoff) {
+			continue
+		}
 
-		for _, sp := range g.samples {
-			if sp.at.Before(cutoff) {
+		// Layer 1 scan: aggregate exact active-window count and per-second peak across 1s ring buckets.
+		bucketWindowCount := 0
+		bucketPeak1s := 0
+		for _, b := range g.secBuckets {
+			if b.count == 0 || b.sec < oldestValidSec || b.sec > nowSec {
+				continue
+			}
+			bucketWindowCount += b.count
+			if b.count > bucketPeak1s {
+				bucketPeak1s = b.count
+			}
+		}
+
+		// Layer 2 scan: walk circular ring in chronological order from sampleHead to collect active latencies.
+		nSamples := len(g.samples)
+		latencies := make([]float64, 0, nSamples)
+		var maxMS float64
+		for i := 0; i < nSamples; i++ {
+			idx := g.sampleHead + i
+			if idx >= nSamples {
+				idx -= nSamples
+			}
+			sp := g.samples[idx]
+			if sp.at.Before(cutoff) || sp.at.After(now) {
 				continue
 			}
 			ms := float64(sp.latencyNS) / 1e6
@@ -209,15 +297,24 @@ func (s *Store) Snapshot(now time.Time, sortBy SortBy) Snapshot {
 			if ms > maxMS {
 				maxMS = ms
 			}
-			if !sp.at.Before(oneSecCutoff) {
-				recent1s++
-			}
 		}
 
-		// Compute peak 1-second burst inside the active window (so short bursts aren't missed between UI ticks).
-		peak1s := computePeak1s(g.samples, cutoff)
-		if recent1s > peak1s {
-			peak1s = recent1s
+		// Reconcile counting vs sampling layers:
+		//   - low QPS (<= maxSamplesPerGroup): len(latencies) preserves exact nanosecond boundary count;
+		//   - high QPS (> maxSamplesPerGroup): bucketWindowCount removes the 2048-sample ceiling.
+		windowCount := bucketWindowCount
+		if len(latencies) > windowCount {
+			windowCount = len(latencies)
+		}
+		if windowCount == 0 {
+			continue
+		}
+
+		// Combine sliding sub-second N+1 peak (catches bursts straddling a second boundary)
+		// with exact 1s bucket peak (preserves true peak rate under high QPS > 2048/s).
+		peak1s := computePeak1sRing(g.samples, g.sampleHead, cutoff, now)
+		if bucketPeak1s > peak1s {
+			peak1s = bucketPeak1s
 		}
 
 		isN1 := g.isSelect && peak1s >= NPlusOneThreshold
@@ -225,7 +322,7 @@ func (s *Store) Snapshot(now time.Time, sortBy SortBy) Snapshot {
 			nPlusOneCount++
 		}
 
-		totalWindowQueries += len(latencies)
+		totalWindowQueries += windowCount
 		sort.Float64s(latencies)
 
 		rows = append(rows, Row{
@@ -235,8 +332,8 @@ func (s *Store) Snapshot(now time.Time, sortBy SortBy) Snapshot {
 			Engine:      g.key.engine,
 			Fingerprint: g.key.fingerprint,
 			Count:       g.totalCount,
-			WindowCount: len(latencies),
-			QPS:         float64(len(latencies)) / effectiveWindow,
+			WindowCount: windowCount,
+			QPS:         float64(windowCount) / effectiveWindow,
 			P50MS:       percentile(latencies, 0.50),
 			P95MS:       percentile(latencies, 0.95),
 			P99MS:       percentile(latencies, 0.99),
@@ -279,15 +376,32 @@ func (s *Store) evictOldestLocked() {
 	}
 }
 
-func computePeak1s(samples []samplePoint, cutoff time.Time) int {
-	// Two-pointer scan over monotonically ordered timestamps.
+// computePeak1sRing runs a two-pointer 1-second sliding-window scan directly over
+// the circular latency ring in chronological order without copying the underlying slice.
+func computePeak1sRing(samples []samplePoint, head int, cutoff, now time.Time) int {
+	n := len(samples)
+	if n == 0 {
+		return 0
+	}
+	at := func(i int) time.Time {
+		idx := head + i
+		if idx >= n {
+			idx -= n
+		}
+		return samples[idx].at
+	}
+
 	left := 0
-	for left < len(samples) && samples[left].at.Before(cutoff) {
+	for left < n && at(left).Before(cutoff) {
 		left++
 	}
 	peak := 0
-	for right := left; right < len(samples); right++ {
-		for samples[right].at.Sub(samples[left].at) > nPlusOneWindow {
+	for right := left; right < n; right++ {
+		rt := at(right)
+		if rt.After(now) {
+			break
+		}
+		for rt.Sub(at(left)) > nPlusOneWindow {
 			left++
 		}
 		if cur := right - left + 1; cur > peak {
