@@ -3,6 +3,7 @@
 [English](./README.md) | 简体中文
 
 [![CI](https://github.com/strings77wzq/ebpf-dbtop/actions/workflows/ci.yml/badge.svg)](https://github.com/strings77wzq/ebpf-dbtop/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/strings77wzq/ebpf-dbtop)](https://github.com/strings77wzq/ebpf-dbtop/releases/latest)
 [![Go](https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
@@ -32,9 +33,10 @@ Keys: [1/p] P99  [2/r] QPS  [3/e] Errors  [4/c] Count  [Space] Pause  [q/Ctrl+C]
 | 方案 | 归因到 PID / 容器 | 零库端开销 / 免密码 | 实时 SQL P99 + 错误 + N+1 | 部署成本 |
 | :--- | :---: | :---: | :---: | :--- |
 | `slow_query_log` / `pg_stat_statements` | 否 | 否（拖慢库端） | 无法按调用方 PID 抓 N+1 | 需连库与权限配置 |
+| 直连型数据库 TUI（`dbtop` / `dolphie` / `mytop`） | 否（仅库侧视角） | 否（需账密 / 本地 socket 认证） | 无法归因到发起方 PID / 容器 | 单二进制，但强依赖数据库直连 |
 | `tcpdump` / `tshark` | 否 | 是 | 需离线手动解析 | 抓包文件极大 |
-| 全套 APM（Datadog / Pixie / Coroot） | 是 | 部分 | 是 | 需部署整套采集集群 |
-| **`ebpf-dbtop`** | **是（PID + 容器名）** | **是（内核只读旁路）** | **是（实时 TUI + `--json`）** | **单个 ~8MB 二进制，零依赖** |
+| 常驻可观测栈（`OTel OBI` / `Datadog` / `Pixie`） | 是 | 部分 | 是 | 需部署 Collector 与后端采集栈 |
+| **`ebpf-dbtop`** | **是（PID + 容器名）** | **是（内核只读旁路）** | **是（实时 TUI + `--json`）** | **单个 ~8MB 二进制，30 秒单机急救** |
 
 ---
 
@@ -73,7 +75,7 @@ sudo ./ebpf-dbtop
 # 监听自定义/映射端口（非标端口自动探测 MySQL/PG 协议）
 sudo ./ebpf-dbtop --ports 3306,5432,15432
 
-# 指定排序并持续采集 10 秒输出纯 JSON（stdout 纯 JSON，stderr 状态行）
+# 脚本与 Coding Agent 排障 JSON 输出（stdout 纯 JSON，stderr 状态行）
 sudo ./ebpf-dbtop --json --sort qps --duration 10s | jq '.rows[:5]'
 
 # 原始抓包帧调试模式
@@ -96,7 +98,7 @@ sudo ./ebpf-dbtop
 
 ```mermaid
 flowchart LR
-    K["内核态<br/>bpf/dbtap.c (~340 行 C)<br/>kprobe/tcp_sendmsg<br/>kprobe+kretprobe/tcp_recvmsg<br/>客户端 dport 过滤 + 512B RingBuf"]
+    K["内核态<br/>bpf/dbtap.c (339 行 C)<br/>kprobe/tcp_sendmsg<br/>kprobe+kretprobe/tcp_recvmsg<br/>客户端 dport 过滤 + 512B RingBuf"]
     -->|"零拷贝 RingBuf"| P["internal/probe<br/>CO-RE 装载 + EventSource"]
     -->|"protocol.Packet"| D["internal/protocol<br/>纯 Go MySQL & PG v3<br/>512B 帧头状态机"]
     -->|"QuerySample"| A["internal/aggregator<br/>PII 脱敏归一化<br/>滑动窗口 P99/QPS/N+1"]

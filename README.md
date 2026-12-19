@@ -3,6 +3,7 @@
 English | [简体中文](./README_CN.md)
 
 [![CI](https://github.com/strings77wzq/ebpf-dbtop/actions/workflows/ci.yml/badge.svg)](https://github.com/strings77wzq/ebpf-dbtop/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/strings77wzq/ebpf-dbtop)](https://github.com/strings77wzq/ebpf-dbtop/releases/latest)
 [![Go](https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
@@ -32,9 +33,10 @@ When database CPU spikes or a connection pool saturates in production, existing 
 | Tool | PID / Container Attribution | Zero DB Overhead / No Creds | Live SQL P99 + Errors + N+1 | Deployment Footprint |
 | :--- | :---: | :---: | :---: | :--- |
 | `slow_query_log` / `pg_stat_statements` | No | No (DB-side overhead) | No N+1 by caller PID | Requires DB config / access |
+| Direct DB TUIs (`dbtop` / `dolphie` / `mytop`) | No (DB-side view only) | No (needs DB creds / socket auth) | No caller PID/container attribution | Single binary, DB connection required |
 | `tcpdump` / `tshark` | No | Yes | Manual offline parsing | Huge pcap files |
-| Full APM (`Datadog` / `Pixie` / `Coroot`) | Yes | Partial | Yes | Heavy cluster / agent stack |
-| **`ebpf-dbtop`** | **Yes (PID + Docker name)** | **Yes (kernel read-only)** | **Yes (live TUI + `--json`)** | **1 binary (~8 MB), zero deps** |
+| APM / OTel eBPF stacks (`OTel OBI` / `Datadog` / `Pixie`) | Yes | Partial | Yes | Collector + telemetry backend stack |
+| **`ebpf-dbtop`** | **Yes (PID + Docker name)** | **Yes (kernel read-only)** | **Yes (live TUI + `--json`)** | **1 binary (~8 MB), 30s ad-hoc triage** |
 
 ---
 
@@ -73,7 +75,7 @@ sudo ./ebpf-dbtop
 # Monitor custom/mapped DB ports (protocol auto-detected on non-standard ports)
 sudo ./ebpf-dbtop --ports 3306,5432,15432
 
-# Scriptable JSON report for 10 seconds (stdout = pure JSON, stderr = readiness status)
+# Scriptable / coding-agent JSON triage report for 10 seconds (stdout = pure JSON, stderr = readiness status)
 sudo ./ebpf-dbtop --json --duration 10s | jq '.rows[:5]'
 
 # Raw captured TCP frame inspection (debug mode)
@@ -96,7 +98,7 @@ sudo ./ebpf-dbtop
 
 ```mermaid
 flowchart LR
-    K["Kernel Space<br/>bpf/dbtap.c (336L C)<br/>kprobe/tcp_sendmsg<br/>kprobe+kretprobe/tcp_recvmsg<br/>Client dport filter + 512B RingBuf"]
+    K["Kernel Space<br/>bpf/dbtap.c (339L C)<br/>kprobe/tcp_sendmsg<br/>kprobe+kretprobe/tcp_recvmsg<br/>Client dport filter + 512B RingBuf"]
     -->|"Zero-copy RingBuf"| P["internal/probe<br/>CO-RE loader + EventSource"]
     -->|"protocol.Packet"| D["internal/protocol<br/>Pure-Go MySQL & PG v3<br/>512B frame-head state machine"]
     -->|"QuerySample"| A["internal/aggregator<br/>PII-safe SQL normalizer<br/>Sliding-window P99/QPS/N+1"]
