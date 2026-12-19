@@ -7,7 +7,7 @@
 [![Go](https://img.shields.io/badge/Go-1.25+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-**零侵入的 MySQL / PostgreSQL 实时终端 `htop`** —— 一个约 **8.1 MB** 的 Go + CO-RE eBPF 单二进制，无需数据库账号密码、无需代理 Sidecar、无需改业务代码，即可将线上实时 SQL 的 QPS、P50/P99 延迟、错误码与 N+1 突发风暴精准归因到 **宿主机 PID 与 Docker 容器名**。
+**零侵入的 MySQL / PostgreSQL 实时终端 `htop`**。约 **8.1 MiB** 的 Go + CO-RE eBPF 单二进制，从明文 TCP 流量统计 SQL 的 QPS、首响应延迟（P50/P99）、错误码与疑似 N+1 突发。按客户端 PID 归因，条件允许时显示 Docker 容器名。无需数据库账号密码、代理 Sidecar 或业务代码改动。
 
 ```text
 ebpf-dbtop v0.1.0 [LIVE]  ports=[3306 5432]  win=60s  conns=4  sort=P99
@@ -43,8 +43,9 @@ Keys: [1/p] P99  [2/r] QPS  [3/e] Errors  [4/c] Count  [Space] Pause  [q/Ctrl+C]
 ## 30 秒快速上手
 
 ### 运行要求
-- Linux 内核 **>= 5.8** 且开启 BTF（存在 `/sys/kernel/btf/vmlinux`）
-- 运行时具备 `CAP_BPF` / `root` 权限
+- 在**客户端所在主机**运行，适用于 MySQL 和 PostgreSQL 明文 TCP 流量。v0.1.0 无法解析 Unix Socket 或 TLS 加密 SQL。
+- Linux/amd64，开启 BTF（`/sys/kernel/btf/vmlinux`）与 kprobe。已在 Linux 6.18 验证。5.8 引入了 RingBuffer，探针还依赖兼容的 `iov_iter` 字段（`iter_type`、`ubuf`、`__iov`）。
+- 建议在宿主机用 `sudo` 运行。Linux 6.18 容器实测需要同时具备 `CAP_BPF` 和 `CAP_PERFMON`，宿主机安全策略也可能限制探针挂载。
 - **目标机无需安装** `clang`、LLVM 或内核头文件（CO-RE 字节码已内嵌在单二进制中）
 
 ### 方式 1：下载预编译单二进制（`linux/amd64`）
@@ -52,6 +53,7 @@ Keys: [1/p] P99  [2/r] QPS  [3/e] Errors  [4/c] Count  [Space] Pause  [q/Ctrl+C]
 ```bash
 curl -sSfL https://github.com/strings77wzq/ebpf-dbtop/releases/latest/download/ebpf-dbtop_linux_amd64.tar.gz \
   | tar -xz
+./ebpf-dbtop --version
 sudo ./ebpf-dbtop
 ```
 
@@ -78,11 +80,13 @@ sudo ./ebpf-dbtop --ports 3306,5432,15432
 # 脚本与 Coding Agent 排障 JSON 输出（stdout 纯 JSON，stderr 状态行）
 sudo ./ebpf-dbtop --json --sort qps --duration 10s | jq '.rows[:5]'
 
-# 原始抓包帧调试模式
+# 原始载荷可能包含凭据或敏感数据，仅对测试流量使用
 sudo ./ebpf-dbtop --raw --ports 5432 --duration 5s
 ```
 
 ### 本地一键体验（真实 Docker MySQL 8.0 + PostgreSQL 16 流量）
+
+请在 Linux Docker 宿主机上使用当前 `main` 分支中的脚本。Release 压缩包只包含可执行文件。演示客户端通过各自容器的回环地址发送明文 TCP 流量，不向宿主机发布数据库端口。
 
 ```bash
 # 终端 1：拉起临时 MySQL 8.0 + PG 16 容器并持续制造慢查询、报错与 N+1 突发
@@ -91,6 +95,8 @@ sudo ./ebpf-dbtop --raw --ports 5432 --duration 5s
 # 终端 2：启动 ebpf-dbtop 实时观测
 sudo ./ebpf-dbtop
 ```
+
+应能看到两种数据库的慢查询、预设的缺表错误以及 PostgreSQL 的 N+1 标记。**MySQL 8 CLI 限制**：协商 `CLIENT_QUERY_ATTRIBUTES` 后，v0.1.0 的 SQL 指纹可能带有协议头字节，25 次查询即使全部计入也可能漏报 N+1。E2E 使用的 MySQL Go 驱动可以触发该标记。请保留真实服务的 TLS 配置。
 
 ---
 
@@ -101,19 +107,19 @@ flowchart LR
     K["内核态<br/>bpf/dbtap.c (339 行 C)<br/>kprobe/tcp_sendmsg<br/>kprobe+kretprobe/tcp_recvmsg<br/>客户端 dport 过滤 + 512B RingBuf"]
     -->|"零拷贝 RingBuf"| P["internal/probe<br/>CO-RE 装载 + EventSource"]
     -->|"protocol.Packet"| D["internal/protocol<br/>纯 Go MySQL & PG v3<br/>512B 帧头状态机"]
-    -->|"QuerySample"| A["internal/aggregator<br/>PII 脱敏归一化<br/>滑动窗口 P99/QPS/N+1"]
+    -->|"QuerySample"| A["internal/aggregator<br/>SQL 指纹归一化<br/>滑动窗口 P99/QPS/N+1"]
     -->|"不可变 Snapshot"| U["internal/ui / --json<br/>bubbletea TUI 或 JSON"]
     M["internal/procmeta<br/>/proc/pid + Docker Unix Socket"] -.->|"容器名归因"| A
 ```
 
 ### 3 个真实踩坑沉淀下来的工程决策
 
-1. **Linux 6.4+ `ITER_UBUF` 与 `tcp_recvmsg` 入口暂存缓冲区地址**
-   - Linux 6.4–6.18 下 Go `net.Conn` 默认走 `ITER_UBUF`（而非 `ITER_IOVEC`），且内核 `skb_copy_datagram_iter()` 会在 `tcp_recvmsg` 执行中原地推进 `msg_iter.iov_offset`。
+1. **`ITER_UBUF` 与 `tcp_recvmsg` 入口暂存缓冲区地址**
+   - 实测 Linux 6.18 上 Go 单缓冲区套接字调用走 `ITER_UBUF`，且内核 `skb_copy_datagram_iter()` 会在 `tcp_recvmsg` 执行中原地推进 `msg_iter.iov_offset`。
    - 探针必须在 `kprobe/tcp_recvmsg` **入口**解析并暂存 `user_buf` 到线程级 HashMap，在 `kretprobe/tcp_recvmsg` 拿到真实返回长度 `ret` 后再拷贝 `min(ret, 512)` 字节。
 2. **CO-RE 遍历 `struct pid.numbers[]` 实现跨 PID Namespace 精准归因**
    - `bpf_get_current_pid_tgid()` 永远返回 root PID namespace 的 PID（在 WSL2 `systemd` 或容器化部署中会导致 `/proc/<pid>/cgroup` 读不到）；而 `bpf_get_ns_current_pid_tgid()` 对嵌套子容器会返回 `-EINVAL`。
-   - 启动时把自身 `/proc/self/ns/pid` inode 写入 BPF map，内核态通过 `bpf_core_field_offset(struct pid, numbers)` 遍历 `numbers[0..3]`，在裸机、WSL2 与嵌套容器下都能准确产出匹配 `/proc` 的 PID。
+   - 探针将观察者的 `/proc/self/ns/pid` inode 与 `task->group_leader->thread_pid->numbers[0..3]` 匹配。如果没有命中，回退的 PID 可能与当前 `/proc` 视图不同。
 3. **512B 帧头 TTFB 状态机（不做无意义的整包流重组）**
    - 对 512B 截断切片强行做多 MB TCP 流重组极易脱同步。改为客户端 `DIR_TX` 登记在途请求（支持 MySQL `COM_QUERY` / `PREPARE`+`EXECUTE`、PG 简单查询 `'Q'` 与单包 Pipeline `'P'/'B'/'E'/'S'`），`DIR_RX` 命中响应首包/错误帧即结算 TTFB RTT 并跳过大结果集后续分片。
 
@@ -148,7 +154,9 @@ make verify              # bpf2go 编译 + DAG 架构检查 + gofmt + go vet + g
 ## 当前边界（v0.1 诚实说明）
 
 - **暂仅支持明文 MySQL / PostgreSQL**：TLS 加密流量（OpenSSL / Go `crypto/tls` uprobe 零侵入解密）属于下一阶段核心攻坚项；当前遇到加密连接会在 `TLS/Skip` 中如实计数，绝不输出乱码 SQL。
-- **单次系统调用前 512B 采样**：超过 ~500 字节的超长 SQL 在指纹中会被安全截断。
+- **每次系统调用采集前 512 字节**。长 SQL 或分片语句可能截断或漏计。归一化无法保证完全脱敏，分享前请检查指纹。
+- **延迟**统计到首个响应为止，包含网络耗时。P50/P99 取窗口内每组最近至多 2,048 条样本。N+1 标记提示排查短时重复 SELECT。
+- **Docker 容器名**依赖可见的客户端 cgroup 和可访问的 Docker socket。条件不足时可能仅显示容器 ID 或进程名。
 - **仅客户端侧 `dport` 过滤**：适用于运行在应用/容器所在宿主机上观测出向数据库连接。
 - **架构**：当前仓库预置 `linux/amd64` CO-RE 字节码。
 

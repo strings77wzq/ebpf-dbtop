@@ -1,45 +1,57 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Spins up temporary local PostgreSQL 16 + MySQL 8.0 containers (--network host)
-# and generates live slow queries, errors, and N+1 bursts for 30s so you can watch
-# or record `sudo ./ebpf-dbtop` in another terminal.
-
-PG_CTR="ebpf-dbtop-demo-pg"
-MYSQL_CTR="ebpf-dbtop-demo-mysql"
+# Each demo client uses its own container's loopback interface. No DB ports
+# are published. Run ebpf-dbtop on the Linux host running the Docker daemon.
 DURATION="${DEMO_SECONDS:-30}"
-
-SUDO=""
-if [ "$(id -u)" -ne 0 ]; then
-  SUDO="sudo"
+DOCKER=(docker)
+if [ "$(id -u)" -ne 0 ] && ! docker info >/dev/null 2>&1; then
+  DOCKER=(sudo docker)
 fi
 
+PG_CTR=""
+MYSQL_CTR=""
 cleanup() {
-  $SUDO docker rm -f "$PG_CTR" "$MYSQL_CTR" >/dev/null 2>&1 || true
+  # Only remove containers created by this invocation, including their anonymous volumes.
+  for id in "$MYSQL_CTR" "$PG_CTR"; do
+    if [ -n "$id" ]; then
+      "${DOCKER[@]}" rm -fv "$id" >/dev/null
+    fi
+  done
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-cleanup
-echo "==> Starting demo Postgres 16 (:5432) and MySQL 8.0 (:3306)..."
-$SUDO docker run -d --name "$PG_CTR" --network host -e POSTGRES_PASSWORD=dbtoppass -e POSTGRES_DB=dbtop postgres:16-alpine >/dev/null
-$SUDO docker run -d --name "$MYSQL_CTR" --network host -e MYSQL_ROOT_PASSWORD=dbtoppass -e MYSQL_DATABASE=dbtop mysql:8.0 --mysqlx=0 >/dev/null
+echo "==> Starting isolated Postgres 16 and MySQL 8.0 demo containers..."
+PG_CTR=$("${DOCKER[@]}" run -d --name "ebpf-dbtop-demo-pg-$$" --network none \
+  -e POSTGRES_PASSWORD=dbtoppass -e POSTGRES_DB=dbtop postgres:16-alpine)
+MYSQL_CTR=$("${DOCKER[@]}" run -d --name "ebpf-dbtop-demo-mysql-$$" --network none \
+  -e MYSQL_ROOT_PASSWORD=dbtoppass -e MYSQL_DATABASE=dbtop mysql:8.0 --mysqlx=0)
+
+wait_for_db() {
+  local id=$1 deadline=$((SECONDS + 90))
+  shift
+  until "${DOCKER[@]}" exec "$id" "$@" >/dev/null 2>&1; do
+    if (( SECONDS >= deadline )) || [ "$("${DOCKER[@]}" inspect -f '{{.State.Running}}' "$id")" != true ]; then
+      echo "Database failed to become ready. Check the container logs below." >&2
+      "${DOCKER[@]}" logs --tail 15 "$id" >&2
+      return 1
+    fi
+    sleep 1
+  done
+}
 
 echo "==> Waiting for DB readiness..."
-for _ in $(seq 1 60); do
-  $SUDO docker exec "$PG_CTR" pg_isready -h 127.0.0.1 -p 5432 -U postgres -d dbtop >/dev/null 2>&1 && break
-  sleep 1
-done
-for _ in $(seq 1 90); do
-  $SUDO docker exec "$MYSQL_CTR" mysql -h 127.0.0.1 -P 3306 -uroot -pdbtoppass -e "SELECT 1" dbtop >/dev/null 2>&1 && break
-  sleep 1
-done
+wait_for_db "$PG_CTR" pg_isready -h 127.0.0.1 -p 5432 -U postgres -d dbtop
+wait_for_db "$MYSQL_CTR" mysql --ssl-mode=DISABLED --get-server-public-key -h 127.0.0.1 -uroot -pdbtoppass -e "SELECT 1" dbtop
 
-echo "==> Ready! Run \`sudo ./ebpf-dbtop\` in another terminal. Generating traffic for ${DURATION}s..."
+echo "==> Ready! Run sudo ./ebpf-dbtop on the host. Generating plaintext traffic for ${DURATION}s..."
+echo "==> Expect slow queries and errors on both engines. MySQL 8 CLI query attributes can hide the N+1 flag in v0.1.0."
 end=$((SECONDS + DURATION))
-while [ $SECONDS -lt $end ]; do
-  # Trigger N+1 burst (25 SELECTs from a single PID inside the container -> shows ctr:<name> + [N+1]),
-  # slow queries, and missing-table errors across Postgres & MySQL.
-  $SUDO docker exec "$PG_CTR" sh -c '
+while [ "$SECONDS" -lt "$end" ]; do
+  # Each client issues 25 SELECTs, a slow query and one intentional error.
+  "${DOCKER[@]}" exec "$PG_CTR" sh -c '
     (
       i=1
       while [ "$i" -le 25 ]; do
@@ -48,9 +60,10 @@ while [ $SECONDS -lt $end ]; do
       done
       echo "SELECT pg_sleep(0.08);"
       echo "SELECT * FROM missing_orders_demo;"
-    ) | PGPASSWORD=dbtoppass psql -h 127.0.0.1 -U postgres -d dbtop >/dev/null 2>&1 || true
+    ) | PGSSLMODE=disable PGPASSWORD=dbtoppass psql -h 127.0.0.1 -U postgres -d dbtop >/dev/null 2>&1
   ' &
-  $SUDO docker exec "$MYSQL_CTR" sh -c '
+  pg_pid=$!
+  "${DOCKER[@]}" exec "$MYSQL_CTR" sh -c '
     (
       i=1
       while [ "$i" -le 25 ]; do
@@ -59,8 +72,10 @@ while [ $SECONDS -lt $end ]; do
       done
       echo "SELECT SLEEP(0.06);"
       echo "SELECT * FROM missing_payments_demo;"
-    ) | mysql -h 127.0.0.1 -uroot -pdbtoppass dbtop --force >/dev/null 2>&1 || true
+    ) | mysql --ssl-mode=DISABLED --get-server-public-key -h 127.0.0.1 -uroot -pdbtoppass dbtop --force >/dev/null 2>&1
   ' &
-  wait
+  mysql_pid=$!
+  wait "$pg_pid"
+  wait "$mysql_pid"
 done
 echo "==> Demo traffic finished."
