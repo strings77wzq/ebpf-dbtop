@@ -229,6 +229,104 @@ func TestCustomPortAutoDetection(t *testing.T) {
 	}
 }
 
+func makeMySQLHandshakeResponse41(capFlags uint32) []byte {
+	var body bytes.Buffer
+	var hdr [32]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], capFlags)
+	binary.LittleEndian.PutUint32(hdr[4:8], 16*1024*1024)
+	hdr[8] = 45 // utf8mb4
+	body.Write(hdr[:])
+	body.WriteString("root\x00\x00")
+	return makeMySQLPacket(1, body.Bytes())
+}
+
+func TestMySQLQueryAttributesZeroParams(t *testing.T) {
+	tr := NewTracker(16)
+	hs := makeMySQLHandshakeResponse41(mysqlCapQueryAttributes | 0x000fa685)
+	tr.Feed(basePacket(true, 3306, 500_000, hs))
+
+	// COM_QUERY with CLIENT_QUERY_ATTRIBUTES (param_count=0, param_set_count=1).
+	qPayload := append([]byte{mysqlComQuery, 0x00, 0x01}, []byte("SELECT id FROM orders WHERE id = 1")...)
+	tr.Feed(basePacket(true, 3306, 1_000_000, makeMySQLPacket(0, qPayload)))
+	out := tr.Feed(basePacket(false, 3306, 4_000_000, makeMySQLPacket(1, []byte{0x01})))
+	if len(out) != 1 {
+		t.Fatalf("expected 1 sample, got %d", len(out))
+	}
+	if out[0].RawSQL != "SELECT id FROM orders WHERE id = 1" {
+		t.Fatalf("unexpected RawSQL: %q", out[0].RawSQL)
+	}
+}
+
+func TestMySQLQueryAttributesMidConnectionAttach(t *testing.T) {
+	tr := NewTracker(16)
+	// No HandshakeResponse41 observed; leading 0x00 0x01 prefix must still be stripped cleanly.
+	qPayload := append([]byte{mysqlComQuery, 0x00, 0x01}, []byte("SELECT 1")...)
+	tr.Feed(basePacket(true, 3306, 1_000_000, makeMySQLPacket(0, qPayload)))
+	out := tr.Feed(basePacket(false, 3306, 2_000_000, makeMySQLPacket(1, []byte{0x01})))
+	if len(out) != 1 {
+		t.Fatalf("expected 1 sample, got %d", len(out))
+	}
+	if out[0].RawSQL != "SELECT 1" {
+		t.Fatalf("unexpected RawSQL on mid-connection attach: %q", out[0].RawSQL)
+	}
+}
+
+func TestMySQLQueryAttributesWithBoundParamsAndNull(t *testing.T) {
+	tr := NewTracker(16)
+	tr.Feed(basePacket(true, 3306, 500_000, makeMySQLHandshakeResponse41(mysqlCapQueryAttributes)))
+
+	// 3 attributes: trace_id (VAR_STRING="req-1"), note (NULL in bitmap), uid (LONGLONG=42).
+	var q bytes.Buffer
+	q.WriteByte(mysqlComQuery)
+	q.WriteByte(3)    // parameter_count = 3
+	q.WriteByte(1)    // parameter_set_count = 1
+	q.WriteByte(0x02) // null_bitmap: param index 1 is NULL
+	q.WriteByte(0x01) // new_params_bind_flag = 1
+
+	// Param 0 meta: VAR_STRING (0xfd), name="trace_id"
+	q.Write([]byte{0xfd, 0x00, 8})
+	q.WriteString("trace_id")
+	// Param 1 meta: VAR_STRING (0xfd), name="note"
+	q.Write([]byte{0xfd, 0x00, 4})
+	q.WriteString("note")
+	// Param 2 meta: LONGLONG (0x08), name="uid"
+	q.Write([]byte{0x08, 0x00, 3})
+	q.WriteString("uid")
+
+	// Param 0 value: "req-1"
+	q.WriteByte(5)
+	q.WriteString("req-1")
+	// Param 1 value: omitted (NULL)
+	// Param 2 value: 8-byte little-endian int64(42)
+	var uid [8]byte
+	binary.LittleEndian.PutUint64(uid[:], 42)
+	q.Write(uid[:])
+
+	q.WriteString("SELECT * FROM users WHERE id = 42")
+
+	tr.Feed(basePacket(true, 3306, 1_000_000, makeMySQLPacket(0, q.Bytes())))
+	out := tr.Feed(basePacket(false, 3306, 5_000_000, makeMySQLPacket(1, []byte{0x01})))
+	if len(out) != 1 {
+		t.Fatalf("expected 1 sample, got %d", len(out))
+	}
+	if out[0].RawSQL != "SELECT * FROM users WHERE id = 42" {
+		t.Fatalf("unexpected RawSQL with bound attributes: %q", out[0].RawSQL)
+	}
+}
+
+func TestMySQLQueryAttributesTruncatedSkipped(t *testing.T) {
+	tr := NewTracker(16)
+	tr.Feed(basePacket(true, 3306, 500_000, makeMySQLHandshakeResponse41(mysqlCapQueryAttributes)))
+
+	// Truncated attribute header/values must fail closed with zero bogus SQL samples.
+	trunc := []byte{mysqlComQuery, 2, 1, 0x00, 0x01, 0xfd, 0x00, 4, 'k', 'e', 'y'}
+	tr.Feed(basePacket(true, 3306, 1_000_000, makeMySQLPacket(0, trunc)))
+	out := tr.Feed(basePacket(false, 3306, 3_000_000, makeMySQLPacket(1, []byte{0x01})))
+	if len(out) != 0 {
+		t.Fatalf("expected truncated attribute packet to emit 0 samples, got %+v", out)
+	}
+}
+
 func BenchmarkTrackerMySQLQuery(b *testing.B) {
 	tr := NewTracker(4096)
 	tx := basePacket(true, 3306, 1_000_000, makeMySQLPacket(0, append([]byte{mysqlComQuery}, []byte("SELECT * FROM orders WHERE user_id = 42 AND status = 'paid'")...)))

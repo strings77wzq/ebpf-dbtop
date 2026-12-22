@@ -96,7 +96,7 @@ Use the script from the current `main` checkout on the Linux Docker host. The re
 sudo ./ebpf-dbtop
 ```
 
-Expect slow queries and intentional missing-table errors from both engines, plus N+1 flags for PostgreSQL. **MySQL 8 CLI caveat:** with `CLIENT_QUERY_ATTRIBUTES`, v0.1.0 can include protocol bytes in the SQL fingerprint and miss the N+1 flag even when it counts all 25 queries. The MySQL Go driver in the E2E test does trigger the flag. Keep TLS enabled on real services.
+Expect slow queries, intentional missing-table errors, and `[N+1 25/s]` bursts from both MySQL 8.0 and PostgreSQL 16. Keep TLS enabled on real services.
 
 ---
 

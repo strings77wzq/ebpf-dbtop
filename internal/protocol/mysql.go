@@ -18,8 +18,12 @@ const (
 	mysqlRespOK  = 0x00
 	mysqlRespERR = 0xff
 
-	// HandshakeResponse41 / SSLRequest capability bit CLIENT_SSL (1 << 11).
-	mysqlCapClientSSL = 0x00000800
+	// HandshakeResponse41 / SSLRequest capability flags.
+	mysqlCapClientSSL       = 0x00000800
+	mysqlCapQueryAttributes = 0x08000000
+
+	// Bounded sanity limit for query attributes in a single captured frame.
+	maxMySQLQueryAttrs = 256
 )
 
 func (t *Tracker) handleMySQLTX(c *connState, ts uint64, payload []byte, origLen uint32) {
@@ -31,13 +35,20 @@ func (t *Tracker) handleMySQLTX(c *connState, ts uint64, payload []byte, origLen
 	pktLen := uint32(payload[0]) | uint32(payload[1])<<8 | uint32(payload[2])<<16
 	seqID := payload[3]
 
-	// Detect SSLRequest (seq_id == 1, 32-byte payload, CLIENT_SSL flag set).
-	if seqID == 1 && pktLen == 32 && len(payload) >= 8 {
+	// Detect SSLRequest (seq_id == 1, 32-byte payload, CLIENT_SSL flag set) and
+	// HandshakeResponse41 (seq_id == 1, >32-byte payload) to track CLIENT_QUERY_ATTRIBUTES.
+	if seqID == 1 && len(payload) >= 8 {
 		capFlags := binary.LittleEndian.Uint32(payload[4:8])
-		if capFlags&mysqlCapClientSSL != 0 {
+		if pktLen == 32 && capFlags&mysqlCapClientSSL != 0 {
 			c.encrypted = true
 			c.engine = EngineTLS
 			t.stats.TLSFrames++
+			return
+		}
+		if pktLen > 32 {
+			if capFlags&mysqlCapQueryAttributes != 0 {
+				c.mysqlQueryAttrs = true
+			}
 			return
 		}
 	}
@@ -57,7 +68,7 @@ func (t *Tracker) handleMySQLTX(c *connState, ts uint64, payload []byte, origLen
 	switch cmd {
 	case mysqlComQuery:
 		c.seenPlaintext = true
-		sql := cleanSQLString(body)
+		sql := cleanSQLString(stripMySQLQueryAttributes(body, c.mysqlQueryAttrs))
 		if sql == "" {
 			return
 		}
@@ -187,6 +198,152 @@ func cleanSQLString(b []byte) string {
 	// Trim trailing null bytes or whitespace cleanly.
 	s := strings.TrimRight(string(b), "\x00")
 	return strings.TrimSpace(s)
+}
+
+func readMySQLLenEncInt(b []byte, off int) (val uint64, next int, ok bool) {
+	if off < 0 || off >= len(b) {
+		return 0, 0, false
+	}
+	first := b[off]
+	switch {
+	case first < 0xfb:
+		return uint64(first), off + 1, true
+	case first == 0xfc:
+		if off+3 > len(b) {
+			return 0, 0, false
+		}
+		return uint64(binary.LittleEndian.Uint16(b[off+1 : off+3])), off + 3, true
+	case first == 0xfd:
+		if off+4 > len(b) {
+			return 0, 0, false
+		}
+		v := uint64(b[off+1]) | uint64(b[off+2])<<8 | uint64(b[off+3])<<16
+		return v, off + 4, true
+	case first == 0xfe:
+		if off+9 > len(b) {
+			return 0, 0, false
+		}
+		return binary.LittleEndian.Uint64(b[off+1 : off+9]), off + 9, true
+	default:
+		return 0, 0, false
+	}
+}
+
+// stripMySQLQueryAttributes removes MySQL 8.0.23+ CLIENT_QUERY_ATTRIBUTES framing
+// (parameter_count, parameter_set_count, and any bound metadata/values) before the SQL text.
+func stripMySQLQueryAttributes(body []byte, negotiated bool) []byte {
+	if !negotiated {
+		// Handle mid-connection attaches where HandshakeResponse41 was missed:
+		// zero-attribute COM_QUERY packets start with (param_count=0, param_set_count=1).
+		if len(body) > 2 && body[0] == 0x00 && body[1] == 0x01 {
+			return body[2:]
+		}
+		return body
+	}
+
+	paramCount, off, ok := readMySQLLenEncInt(body, 0)
+	if !ok {
+		return nil
+	}
+	paramSetCount, off, ok := readMySQLLenEncInt(body, off)
+	if !ok || paramSetCount != 1 {
+		return nil
+	}
+	if paramCount == 0 {
+		return body[off:]
+	}
+	if paramCount > maxMySQLQueryAttrs {
+		return nil
+	}
+
+	nullBitmapLen := int((paramCount + 7) / 8)
+	if off+nullBitmapLen+1 > len(body) {
+		return nil
+	}
+	nullBitmap := body[off : off+nullBitmapLen]
+	off += nullBitmapLen
+	if body[off] != 0x01 { // new_params_bind_flag
+		return nil
+	}
+	off++
+
+	fieldTypes := make([]byte, int(paramCount))
+	for i := 0; i < int(paramCount); i++ {
+		if off+2 > len(body) {
+			return nil
+		}
+		fieldTypes[i] = body[off]
+		off += 2 // type byte + unsigned/flags byte
+		nameLen, nextOff, ok := readMySQLLenEncInt(body, off)
+		if !ok || nameLen > uint64(len(body)-nextOff) {
+			return nil
+		}
+		off = nextOff + int(nameLen)
+	}
+
+	for i := 0; i < int(paramCount); i++ {
+		if (nullBitmap[i/8] & (1 << uint(i%8))) != 0 {
+			continue
+		}
+		nextOff, ok := skipMySQLBinaryValue(body, off, fieldTypes[i])
+		if !ok {
+			return nil
+		}
+		off = nextOff
+	}
+
+	return body[off:]
+}
+
+func skipMySQLBinaryValue(b []byte, off int, fieldType byte) (int, bool) {
+	switch fieldType {
+	case 0x01: // TINY
+		if off+1 > len(b) {
+			return 0, false
+		}
+		return off + 1, true
+	case 0x02, 0x0d: // SHORT, YEAR
+		if off+2 > len(b) {
+			return 0, false
+		}
+		return off + 2, true
+	case 0x03, 0x04, 0x09: // LONG, FLOAT, INT24
+		if off+4 > len(b) {
+			return 0, false
+		}
+		return off + 4, true
+	case 0x05, 0x08: // DOUBLE, LONGLONG
+		if off+8 > len(b) {
+			return 0, false
+		}
+		return off + 8, true
+	case 0x06: // NULL
+		return off, true
+	case 0x07, 0x0a, 0x0b, 0x0c: // TIMESTAMP, DATE, TIME, DATETIME
+		if off >= len(b) {
+			return 0, false
+		}
+		n := int(b[off])
+		if off+1+n > len(b) {
+			return 0, false
+		}
+		return off + 1 + n, true
+	case 0x00, 0x0f, 0x10: // DECIMAL, VARCHAR, BIT
+		vLen, nextOff, ok := readMySQLLenEncInt(b, off)
+		if !ok || vLen > uint64(len(b)-nextOff) {
+			return 0, false
+		}
+		return nextOff + int(vLen), true
+	default:
+		if fieldType >= 0xf5 && fieldType <= 0xfe { // JSON, NEWDECIMAL, ENUM, SET, BLOBs, VAR_STRING, STRING
+			vLen, nextOff, ok := readMySQLLenEncInt(b, off)
+			if !ok || vLen > uint64(len(b)-nextOff) {
+				return 0, false
+			}
+			return nextOff + int(vLen), true
+		}
+		return 0, false
+	}
 }
 
 func safeSub(end, start uint64) uint64 {

@@ -175,3 +175,91 @@ func TestRunPipelineEndToEndJSONReport(t *testing.T) {
 		t.Fatalf("unexpected row[1]: %+v", rep.Rows[1])
 	}
 }
+
+func TestRunPipelineMySQL8QueryAttributesNPlusOne(t *testing.T) {
+	mysqlOK := []byte{0x07, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00}
+
+	var events []probe.Event
+	// Simulate MySQL 8 HandshakeResponse41 with CLIENT_QUERY_ATTRIBUTES (1<<27).
+	hsBody := make([]byte, 38)
+	binary.LittleEndian.PutUint32(hsBody[0:4], 0x08000000)
+	hsPkt := make([]byte, 4+len(hsBody))
+	hsPkt[0], hsPkt[1], hsPkt[2], hsPkt[3] = byte(len(hsBody)), 0, 0, 1
+	copy(hsPkt[4:], hsBody)
+	events = append(events, probe.Event{
+		TimestampNS: 1_000_000,
+		PID:         3333,
+		CgroupID:    3,
+		Comm:        "mysql",
+		SrcAddr:     netip.MustParseAddr("127.0.0.1"),
+		SrcPort:     43000,
+		DstAddr:     netip.MustParseAddr("127.0.0.1"),
+		DstPort:     3306,
+		Direction:   probe.DirTX,
+		OrigLen:     uint32(len(hsPkt)),
+		Payload:     hsPkt,
+	})
+
+	for i := 1; i <= 25; i++ {
+		sql := "SELECT id FROM (SELECT 1 AS id) demo_n1 WHERE id = 1"
+		payload := append([]byte{0x03, 0x00, 0x01}, []byte(sql)...)
+		n := len(payload)
+		pkt := make([]byte, 4+n)
+		pkt[0], pkt[1], pkt[2], pkt[3] = byte(n), byte(n>>8), byte(n>>16), 0
+		copy(pkt[4:], payload)
+
+		baseTS := uint64(10_000_000 + i*1_000_000)
+		events = append(events,
+			probe.Event{
+				TimestampNS: baseTS,
+				PID:         3333,
+				CgroupID:    3,
+				Comm:        "mysql",
+				SrcAddr:     netip.MustParseAddr("127.0.0.1"),
+				SrcPort:     43000,
+				DstAddr:     netip.MustParseAddr("127.0.0.1"),
+				DstPort:     3306,
+				Direction:   probe.DirTX,
+				OrigLen:     uint32(len(pkt)),
+				Payload:     pkt,
+			},
+			probe.Event{
+				TimestampNS: baseTS + 400_000,
+				PID:         3333,
+				CgroupID:    3,
+				Comm:        "mysql",
+				SrcAddr:     netip.MustParseAddr("127.0.0.1"),
+				SrcPort:     43000,
+				DstAddr:     netip.MustParseAddr("127.0.0.1"),
+				DstPort:     3306,
+				Direction:   probe.DirRX,
+				OrigLen:     uint32(len(mysqlOK)),
+				Payload:     mysqlOK,
+			},
+		)
+	}
+
+	var out bytes.Buffer
+	err := RunPipeline(context.Background(), &fakeSource{events: events}, Config{
+		Version: "0.1.1-test",
+		Ports:   []uint16{3306, 5432},
+		Window:  60 * time.Second,
+		SortBy:  "qps",
+		JSONOut: true,
+	}, &out)
+	if err != nil {
+		t.Fatalf("RunPipeline failed: %v", err)
+	}
+
+	var rep Report
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal report: %v\n%s", err, out.String())
+	}
+	if rep.TotalQueries != 25 || rep.NPlusOneCount != 1 || len(rep.Rows) != 1 {
+		t.Fatalf("expected 25 queries & N+1=1, got %+v", rep)
+	}
+	row := rep.Rows[0]
+	if !row.NPlusOne || row.Peak1sRate < 20 || !strings.HasPrefix(row.Fingerprint, "SELECT ") {
+		t.Fatalf("expected clean SELECT N+1 row, got %+v", row)
+	}
+}

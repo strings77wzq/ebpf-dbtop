@@ -96,7 +96,7 @@ sudo ./ebpf-dbtop --raw --ports 5432 --duration 5s
 sudo ./ebpf-dbtop
 ```
 
-应能看到两种数据库的慢查询、预设的缺表错误以及 PostgreSQL 的 N+1 标记。**MySQL 8 CLI 限制**：协商 `CLIENT_QUERY_ATTRIBUTES` 后，v0.1.0 的 SQL 指纹可能带有协议头字节，25 次查询即使全部计入也可能漏报 N+1。E2E 使用的 MySQL Go 驱动可以触发该标记。请保留真实服务的 TLS 配置。
+应能同时看到 MySQL 8.0 与 PostgreSQL 16 的慢查询、预设缺表错误及 `[N+1 25/s]` 突发标记。生产环境请始终保持真实服务的 TLS 加密。
 
 ---
 

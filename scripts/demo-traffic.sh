@@ -4,6 +4,8 @@ set -euo pipefail
 # Each demo client uses its own container's loopback interface. No DB ports
 # are published. Run ebpf-dbtop on the Linux host running the Docker daemon.
 DURATION="${DEMO_SECONDS:-30}"
+PG_NAME="${DEMO_PG_NAME:-demo-pg-$$}"
+MYSQL_NAME="${DEMO_MYSQL_NAME:-demo-mysql-$$}"
 DOCKER=(docker)
 if [ "$(id -u)" -ne 0 ] && ! docker info >/dev/null 2>&1; then
   DOCKER=(sudo docker)
@@ -24,9 +26,9 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 echo "==> Starting isolated Postgres 16 and MySQL 8.0 demo containers..."
-PG_CTR=$("${DOCKER[@]}" run -d --name "ebpf-dbtop-demo-pg-$$" --network none \
+PG_CTR=$("${DOCKER[@]}" run -d --name "$PG_NAME" --network none \
   -e POSTGRES_PASSWORD=dbtoppass -e POSTGRES_DB=dbtop postgres:16-alpine)
-MYSQL_CTR=$("${DOCKER[@]}" run -d --name "ebpf-dbtop-demo-mysql-$$" --network none \
+MYSQL_CTR=$("${DOCKER[@]}" run -d --name "$MYSQL_NAME" --network none \
   -e MYSQL_ROOT_PASSWORD=dbtoppass -e MYSQL_DATABASE=dbtop mysql:8.0 --mysqlx=0)
 
 wait_for_db() {
@@ -47,7 +49,7 @@ wait_for_db "$PG_CTR" pg_isready -h 127.0.0.1 -p 5432 -U postgres -d dbtop
 wait_for_db "$MYSQL_CTR" mysql --ssl-mode=DISABLED --get-server-public-key -h 127.0.0.1 -uroot -pdbtoppass -e "SELECT 1" dbtop
 
 echo "==> Ready! Run sudo ./ebpf-dbtop on the host. Generating plaintext traffic for ${DURATION}s..."
-echo "==> Expect slow queries and errors on both engines. MySQL 8 CLI query attributes can hide the N+1 flag in v0.1.0."
+echo "==> Expect slow queries, errors, and N+1 bursts on both engines."
 end=$((SECONDS + DURATION))
 while [ "$SECONDS" -lt "$end" ]; do
   # Each client issues 25 SELECTs, a slow query and one intentional error.

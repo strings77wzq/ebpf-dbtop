@@ -23,7 +23,8 @@ type connState struct {
 	seenPlaintext bool
 	inFlight      *inFlightQuery
 
-	// MySQL prepared-statement state.
+	// MySQL prepared-statement & capability state.
+	mysqlQueryAttrs       bool
 	pendingPrepareSQL     string
 	pendingPrepareStartNS uint64
 	pendingPrepareTrunc   bool
