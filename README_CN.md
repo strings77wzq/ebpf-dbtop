@@ -10,7 +10,7 @@
 **零侵入的 MySQL / PostgreSQL 实时终端 `htop`**。约 **8.1 MiB** 的 Go + CO-RE eBPF 单二进制，从明文 TCP 流量统计 SQL 的 QPS、首响应延迟（P50/P99）、错误码与疑似 N+1 突发。按客户端 PID 归因，条件允许时显示 Docker 容器名。无需数据库账号密码、代理 Sidecar 或业务代码改动。
 
 ```text
-ebpf-dbtop v0.1.0 [LIVE]  ports=[3306 5432]  win=60s  conns=4  sort=P99
+ebpf-dbtop v0.1.1 [LIVE]  ports=[3306 5432]  win=60s  conns=4  sort=P99
 QPS: 63.0  Total: 63  Errors: 2  N+1: 2  Dropped: 0  TLS/Skip: 0
 ────────────────────────────────────────────────────────────────────────────────────────────────────────
 PID     SOURCE             ENGINE       QPS    P50ms    P99ms  COUNT   ERR  NORMALIZED SQL
@@ -43,7 +43,7 @@ Keys: [1/p] P99  [2/r] QPS  [3/e] Errors  [4/c] Count  [Space] Pause  [q/Ctrl+C]
 ## 30 秒快速上手
 
 ### 运行要求
-- 在**客户端所在主机**运行，适用于 MySQL 和 PostgreSQL 明文 TCP 流量。v0.1.0 无法解析 Unix Socket 或 TLS 加密 SQL。
+- 在**客户端所在主机**运行，适用于 MySQL 和 PostgreSQL 明文 TCP 流量。v0.1 暂不支持解析 Unix Socket 或 TLS 加密 SQL。
 - Linux/amd64，开启 BTF（`/sys/kernel/btf/vmlinux`）与 kprobe。已在 Linux 6.18 验证。5.8 引入了 RingBuffer，探针还依赖兼容的 `iov_iter` 字段（`iter_type`、`ubuf`、`__iov`）。
 - 建议在宿主机用 `sudo` 运行。Linux 6.18 容器实测需要同时具备 `CAP_BPF` 和 `CAP_PERFMON`，宿主机安全策略也可能限制探针挂载。
 - **目标机无需安装** `clang`、LLVM 或内核头文件（CO-RE 字节码已内嵌在单二进制中）
@@ -121,7 +121,7 @@ flowchart LR
    - `bpf_get_current_pid_tgid()` 永远返回 root PID namespace 的 PID（在 WSL2 `systemd` 或容器化部署中会导致 `/proc/<pid>/cgroup` 读不到）；而 `bpf_get_ns_current_pid_tgid()` 对嵌套子容器会返回 `-EINVAL`。
    - 探针将观察者的 `/proc/self/ns/pid` inode 与 `task->group_leader->thread_pid->numbers[0..3]` 匹配。如果没有命中，回退的 PID 可能与当前 `/proc` 视图不同。
 3. **512B 帧头 TTFB 状态机（不做无意义的整包流重组）**
-   - 对 512B 截断切片强行做多 MB TCP 流重组极易脱同步。改为客户端 `DIR_TX` 登记在途请求（支持 MySQL `COM_QUERY` / `PREPARE`+`EXECUTE`、PG 简单查询 `'Q'` 与单包 Pipeline `'P'/'B'/'E'/'S'`），`DIR_RX` 命中响应首包/错误帧即结算 TTFB RTT 并跳过大结果集后续分片。
+   - 对 512B 截断切片强行做多 MB TCP 流重组极易脱同步。改为客户端 `DIR_TX` 登记在途请求（支持 MySQL `COM_QUERY` 及 MySQL 8 `CLIENT_QUERY_ATTRIBUTES` 帧头、`PREPARE`+`EXECUTE`、PG 简单查询 `'Q'` 与单包 Pipeline `'P'/'B'/'E'/'S'`），`DIR_RX` 命中响应首包/错误帧即结算 TTFB RTT 并跳过大结果集后续分片。
 
 ---
 
@@ -158,7 +158,7 @@ make verify              # bpf2go 编译 + DAG 架构检查 + gofmt + go vet + g
 - **延迟**统计到首个响应为止，包含网络耗时。P50/P99 取窗口内每组最近至多 2,048 条样本。N+1 标记提示排查短时重复 SELECT。
 - **Docker 容器名**依赖可见的客户端 cgroup 和可访问的 Docker socket。条件不足时可能仅显示容器 ID 或进程名。
 - **仅客户端侧 `dport` 过滤**：适用于运行在应用/容器所在宿主机上观测出向数据库连接。
-- **架构**：当前仓库预置 `linux/amd64` CO-RE 字节码。
+- **架构**：v0.1 预置 `linux/amd64` CO-RE 字节码（下一阶段计划支持 `arm64`）。
 
 ---
 

@@ -10,7 +10,7 @@ English | [简体中文](./README_CN.md)
 **Zero-instrumentation `htop` for MySQL & PostgreSQL** — an **8.1 MiB** Go + CO-RE eBPF binary for plaintext TCP traffic. See QPS, time to first response (P50/P99), errors and possible N+1 bursts by client PID and, when available, Docker container name. No database credentials, sidecar or app changes required.
 
 ```text
-ebpf-dbtop v0.1.0 [LIVE]  ports=[3306 5432]  win=60s  conns=4  sort=P99
+ebpf-dbtop v0.1.1 [LIVE]  ports=[3306 5432]  win=60s  conns=4  sort=P99
 QPS: 63.0  Total: 63  Errors: 2  N+1: 2  Dropped: 0  TLS/Skip: 0
 ────────────────────────────────────────────────────────────────────────────────────────────────────────
 PID     SOURCE             ENGINE       QPS    P50ms    P99ms  COUNT   ERR  NORMALIZED SQL
@@ -43,7 +43,7 @@ When database CPU spikes or a connection pool saturates in production, existing 
 ## Quickstart (30 Seconds)
 
 ### Requirements
-- Run on the **client host** with plaintext MySQL or PostgreSQL over TCP. Unix sockets and TLS-encrypted SQL are outside v0.1.0's scope.
+- Run on the **client host** with plaintext MySQL or PostgreSQL over TCP. Unix sockets and TLS-encrypted SQL are outside v0.1's scope.
 - Linux/amd64 with BTF (`/sys/kernel/btf/vmlinux`) and kprobes. Tested on Linux 6.18. Ring buffer support since 5.8 alone is insufficient. The probe also needs compatible `iov_iter` fields (`iter_type`, `ubuf`, `__iov`).
 - Use `sudo` on the host. In our Linux 6.18 container test, tracing required both `CAP_BPF` and `CAP_PERFMON`. Host security policies may still restrict tracing.
 - **No** `clang`, LLVM, or kernel headers required on the target host (CO-RE bytecode is embedded in the binary)
@@ -78,7 +78,7 @@ sudo ./ebpf-dbtop
 sudo ./ebpf-dbtop --ports 3306,5432,15432
 
 # Scriptable / coding-agent JSON triage report for 10 seconds (stdout = pure JSON, stderr = readiness status)
-sudo ./ebpf-dbtop --json --duration 10s | jq '.rows[:5]'
+sudo ./ebpf-dbtop --json --sort qps --duration 10s | jq '.rows[:5]'
 
 # Raw TCP payloads may contain credentials and sensitive data. Use only with test traffic.
 sudo ./ebpf-dbtop --raw --ports 5432 --duration 5s
@@ -122,7 +122,7 @@ flowchart LR
    - The probe matches the observer's `/proc/self/ns/pid` inode against `task->group_leader->thread_pid->numbers[0..3]`. If no entry matches, the fallback PID can differ from the one visible in the observer's `/proc`.
 3. **512B Frame-Head TTFB State Machine (No Multi-MB Stream Reassembly)**
    - Attempting full TCP stream reassembly over 512B kernel slices desynchronizes on multi-MB `SELECT` results.
-   - Instead, `ebpf-dbtop` tracks per-connection in-flight requests (`COM_QUERY`, `COM_STMT_PREPARE/EXECUTE`, PostgreSQL Simple `'Q'` and pipelined Extended `'P'/'B'/'E'/'S'` in a single write), settles TTFB RTT on the response head (`seq_id==1` for MySQL; first backend result/error frame for PG), and ignores trailing payload chunks.
+   - Instead, `ebpf-dbtop` tracks per-connection in-flight requests (`COM_QUERY` including MySQL 8 `CLIENT_QUERY_ATTRIBUTES` framing, `COM_STMT_PREPARE/EXECUTE`, PostgreSQL Simple `'Q'` and pipelined Extended `'P'/'B'/'E'/'S'` in a single write), settles TTFB RTT on the response head (`seq_id==1` for MySQL; first backend result/error frame for PG), and ignores trailing payload chunks.
 
 ---
 
