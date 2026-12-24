@@ -9,20 +9,9 @@
 
 **零侵入的 MySQL / PostgreSQL 实时终端 `htop`**。约 **8.1 MiB** 的 Go + CO-RE eBPF 单二进制，从明文 TCP 流量统计 SQL 的 QPS、首响应延迟（P50/P99）、错误码与疑似 N+1 突发。按客户端 PID 归因，条件允许时显示 Docker 容器名。无需数据库账号密码、代理 Sidecar 或业务代码改动。
 
-```text
-ebpf-dbtop v0.1.1 [LIVE]  ports=[3306 5432]  win=60s  conns=4  sort=P99
-QPS: 63.0  Total: 63  Errors: 2  N+1: 2  Dropped: 0  TLS/Skip: 0
-────────────────────────────────────────────────────────────────────────────────────────────────────────
-PID     SOURCE             ENGINE       QPS    P50ms    P99ms  COUNT   ERR  NORMALIZED SQL
-21574   ctr:orders-api     postgres     2.0    51.15    51.40      2     0  SELECT pg_sleep(?)::text
-21574   ctr:orders-api     mysql        2.0    50.95    51.06      2     0  SELECT SLEEP(?)
-21574   ctr:orders-api     mysql       25.0     0.37     3.27     25     0  [N+1 25/s] SELECT id FROM (SELECT ? AS id) e2e_n1_mysql WHERE id = ?
-21574   ctr:orders-api     mysql        1.0     1.63     1.63      1     1  [MySQL:1146] SELECT * FROM ebpf_dbtop_missing_table_e2e
-21574   ctr:orders-api     postgres    25.0     0.32     0.62     25     0  [N+1 25/s] SELECT ? AS e2e_n1_pg WHERE ? = ?
-21574   ctr:orders-api     postgres     1.0     0.49     0.49      1     1  [PG:42P01] SELECT * FROM ebpf_dbtop_missing_table_e2e
+![ebpf-dbtop v0.1.1 实时抓取 MySQL 8.0 与 PostgreSQL 16 终端实拍](docs/assets/demo-v0.1.1.jpg)
 
-Keys: [1/p] P99  [2/r] QPS  [3/e] Errors  [4/c] Count  [Space] Pause  [q/Ctrl+C] Quit
-```
+*本机真核运行 `v0.1.1` 实拍（隔离 Docker 容器 `ctr:pay-mysql` 与 `ctr:orders-pg`）：同时捕获双引擎慢查询（`~60ms` / `~82ms`）、`[N+1 25/s]` 突发、`[MySQL:1146]` 与 `[PG:42P01]` 报错，且 `Dropped: 0`、`TLS/Skip: 0`。*
 
 ---
 

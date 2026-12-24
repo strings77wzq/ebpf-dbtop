@@ -9,20 +9,9 @@ English | [简体中文](./README_CN.md)
 
 **Zero-instrumentation `htop` for MySQL & PostgreSQL** — an **8.1 MiB** Go + CO-RE eBPF binary for plaintext TCP traffic. See QPS, time to first response (P50/P99), errors and possible N+1 bursts by client PID and, when available, Docker container name. No database credentials, sidecar or app changes required.
 
-```text
-ebpf-dbtop v0.1.1 [LIVE]  ports=[3306 5432]  win=60s  conns=4  sort=P99
-QPS: 63.0  Total: 63  Errors: 2  N+1: 2  Dropped: 0  TLS/Skip: 0
-────────────────────────────────────────────────────────────────────────────────────────────────────────
-PID     SOURCE             ENGINE       QPS    P50ms    P99ms  COUNT   ERR  NORMALIZED SQL
-21574   ctr:orders-api     postgres     2.0    51.15    51.40      2     0  SELECT pg_sleep(?)::text
-21574   ctr:orders-api     mysql        2.0    50.95    51.06      2     0  SELECT SLEEP(?)
-21574   ctr:orders-api     mysql       25.0     0.37     3.27     25     0  [N+1 25/s] SELECT id FROM (SELECT ? AS id) e2e_n1_mysql WHERE id = ?
-21574   ctr:orders-api     mysql        1.0     1.63     1.63      1     1  [MySQL:1146] SELECT * FROM ebpf_dbtop_missing_table_e2e
-21574   ctr:orders-api     postgres    25.0     0.32     0.62     25     0  [N+1 25/s] SELECT ? AS e2e_n1_pg WHERE ? = ?
-21574   ctr:orders-api     postgres     1.0     0.49     0.49      1     1  [PG:42P01] SELECT * FROM ebpf_dbtop_missing_table_e2e
+![ebpf-dbtop v0.1.1 live TUI capturing MySQL 8.0 and PostgreSQL 16 queries](docs/assets/demo-v0.1.1.jpg)
 
-Keys: [1/p] P99  [2/r] QPS  [3/e] Errors  [4/c] Count  [Space] Pause  [q/Ctrl+C] Quit
-```
+*Live capture on Linux with `v0.1.1` against isolated Docker MySQL 8.0 (`ctr:pay-mysql`) and PostgreSQL 16 (`ctr:orders-pg`) containers: slow queries (`~60ms` / `~82ms`), `[N+1 25/s]` bursts, `[MySQL:1146]` & `[PG:42P01]` errors, `Dropped: 0`, `TLS/Skip: 0`.*
 
 ---
 
